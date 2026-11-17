@@ -1,0 +1,264 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {advertisedContext, Catalog, modelFrom, serverURL, thinkingMap, type Entry} from '../src/catalog.ts';
+import {explainError, MissingModelError, OllamaConnectionError} from '../src/errors.ts';
+
+const local: Entry = {tag: {name: 'local:latest', digest: 'a'}, show: {
+  capabilities: ['completion', 'tools', 'vision', 'thinking'],
+  thinking: {values: [false, true], default: true},
+  model_info: {'qwen.context_length': 262144},
+}};
+
+test('normalizes Ollama host and /v1 endpoint without losing a server prefix', () => {
+  assert.equal(serverURL('localhost:11434'), 'http://localhost:11434');
+  assert.equal(serverURL('https://example.test/ollama/v1/'), 'https://example.test/ollama');
+  assert.throws(() => serverURL('https://user:secret@example.test'), /without credentials/);
+});
+
+test('boolean and named thinking expose only controls the model advertises', () => {
+  assert.deepEqual(thinkingMap(local.show), {off: 'none', minimal: null, low: null, medium: 'medium', high: null, xhigh: null, max: null});
+  assert.deepEqual(thinkingMap({thinking: {values: ['low', 'high', 'max']}}), {off: null, minimal: null, low: 'low', medium: null, high: 'high', xhigh: null, max: 'max'});
+});
+
+test('loaded allocation wins over architecture maximum, only for the matching digest', () => {
+  const model = modelFrom(local, 'http://localhost:11434', {name: 'local:latest', digest: 'a', context_length: 65536})!;
+  assert.equal(model.contextWindow, 65536);
+  assert.equal(model.compat?.maxTokensField, 'max_tokens');
+  assert.deepEqual(model.input, ['text', 'image']);
+  assert.equal(modelFrom(local, 'http://localhost:11434', {name: 'local:latest', digest: 'older', context_length: 65536})!.contextWindow, 262144);
+  assert.equal(modelFrom({...local, show: {capabilities: ['embedding']}}, 'http://localhost:11434'), undefined);
+});
+
+test('context comes from the generation architecture, not a vision encoder', () => {
+  assert.equal(advertisedContext({model_info: {'clip.context_length': 1024, 'general.architecture': 'qwen', 'qwen.context_length': 262144}}), 262144);
+  assert.equal(advertisedContext({model_info: {'clip.context_length': 1024, 'qwen.context_length': 262144}}), undefined);
+});
+
+test('copied aliases use one matching digest allocation while mismatches and ambiguous runners stay unknown', async () => {
+  let allocations = [{name: 'original:latest', digest: 'a', context_length: 65536}];
+  const catalog = new Catalog('http://localhost:11434', async input => {
+    const path = new URL(String(input)).pathname;
+    if (path === '/api/tags') return Response.json({models: [local.tag]});
+    if (path === '/api/show') return Response.json(local.show);
+    if (path === '/api/ps') return Response.json({models: allocations});
+    throw new Error('No model load is needed for an already allocated alias');
+  });
+  await catalog.refresh();
+  await catalog.prepare(local.tag.name);
+  assert.equal(catalog.allocation(local.tag.name), 65536);
+  assert.equal(catalog.models()[0].contextWindow, 65536);
+  catalog.guard(catalog.models()[0]);
+
+  allocations = [{name: 'original:latest', digest: 'different', context_length: 65536}];
+  await catalog.refresh();
+  assert.equal(catalog.allocation(local.tag.name), undefined);
+  assert.throws(() => catalog.guard(catalog.models()[0]), /active context.*unknown/);
+
+  allocations = [{name: 'original:latest', digest: 'a', context_length: 65536},
+    {name: 'second:latest', digest: 'a', context_length: 32768}];
+  await catalog.refresh();
+  assert.equal(catalog.allocation(local.tag.name), undefined);
+  assert.throws(() => catalog.guard(catalog.models()[0]), /active context.*unknown/);
+
+  allocations.push({name: local.tag.name, digest: 'a', context_length: 16384});
+  await catalog.refresh();
+  assert.equal(catalog.models()[0].contextWindow, 16384);
+  catalog.guard(catalog.models()[0]);
+});
+
+test('stale 404 and retired 410 aliases do not hide available models', async () => {
+  let unavailable = true;
+  const fetcher: typeof fetch = async (input, init) => {
+    const path = new URL(String(input)).pathname;
+    if (path === '/api/tags') return Response.json({models: [local.tag, {name: 'removed'}, {name: 'retired:cloud'}]});
+    if (path === '/api/ps') return Response.json({models: []});
+    if (path === '/api/show') {
+      const {model} = JSON.parse(String(init?.body));
+      if (unavailable && model === 'removed') return Response.json({error: 'not found'}, {status: 404});
+      if (unavailable && model === 'retired:cloud') return Response.json({error: 'retired'}, {status: 410});
+      return Response.json(local.show);
+    }
+    throw new Error('Unexpected endpoint');
+  };
+  const catalog = new Catalog('http://localhost:11434', fetcher);
+  await catalog.refresh();
+  assert.deepEqual(catalog.models().map(model => model.id), [local.tag.name]);
+  const notice = catalog.discoveryNotice()!;
+  assert.match(notice, /1 model available\. Couldn’t list 2 entries/);
+  assert.match(notice, /removed — model details unavailable \(404\)/);
+  assert.match(notice, /retired:cloud — model details unavailable \(410\)/);
+  const published = new Catalog('http://localhost:11434', fetcher);
+  published.adopt(catalog.fork());
+  assert.equal(published.discoveryNotice(), notice);
+  unavailable = false;
+  await catalog.refresh();
+  assert.equal(catalog.models().length, 3);
+  assert.equal(catalog.discoveryNotice(), undefined);
+});
+
+test('notice explains missing metadata while chat-only models stay available', async () => {
+  const fetcher: typeof fetch = async (input, init) => {
+    const path = new URL(String(input)).pathname;
+    if (path === '/api/tags') return Response.json({models: [{name: 'chat-only'}, {name: 'no-metadata'}]});
+    if (path === '/api/ps') return Response.json({models: []});
+    if (path === '/api/show') {
+      const {model} = JSON.parse(String(init?.body));
+      return Response.json(model === 'chat-only' ? {...local.show, capabilities: ['completion']} : {});
+    }
+    throw new Error('Unexpected endpoint');
+  };
+  const catalog = new Catalog('http://localhost:11434', fetcher);
+  await catalog.refresh();
+  assert.deepEqual(catalog.models().map(model => model.id), ['chat-only']);
+  assert.equal(catalog.discoveryNotice(), 'Ollama: 1 model available. Couldn’t list 1 entry:\n• no-metadata — missing model metadata');
+});
+
+test('selected-model preparation loads only that model with no prompt generation', async () => {
+  const calls: {path: string; data: unknown}[] = [];
+  let loaded = false;
+  const fetcher: typeof fetch = async (input, init) => {
+    const path = new URL(String(input)).pathname;
+    const data = init?.body ? JSON.parse(String(init.body)) : undefined;
+    calls.push({path, data});
+    if (path === '/api/tags') return Response.json({models: [local.tag]});
+    if (path === '/api/show') return Response.json(local.show);
+    if (path === '/api/ps') return Response.json({models: loaded ? [{name: local.tag.name, digest: 'a', context_length: 65536}] : []});
+    if (path === '/api/generate') { loaded = true; return Response.json({done: true, done_reason: 'load'}); }
+    throw new Error('Unexpected endpoint');
+  };
+  const catalog = new Catalog('http://localhost:11434', fetcher);
+  await catalog.refresh();
+  assert.throws(() => catalog.guard(catalog.models()[0]), /unknown/);
+  await catalog.prepare(local.tag.name);
+  assert.equal(catalog.models()[0].contextWindow, 65536);
+  assert.deepEqual(calls.filter(c => c.path === '/api/generate'), [{path: '/api/generate', data: {model: 'local:latest', prompt: '', stream: false}}]);
+  catalog.guard(catalog.models()[0]);
+  assert.throws(() => catalog.guard({...catalog.models()[0], contextWindow: 262144}), /65536/);
+});
+
+test('errors give route-appropriate recovery and preserve overflow/retry diagnostics', () => {
+  assert.match(explainError('401 Unauthorized', 'http://localhost:11434'), /ollama signin/);
+  assert.match(explainError("404 model 'gone' not found", 'http://localhost:11434'), /\/model/);
+  assert.match(explainError("404 model 'gone' not found", 'http://localhost:11434', 'local:latest'), /ollama pull local:latest/);
+  assert.doesNotMatch(explainError('401 Unauthorized', 'http://localhost:11434', 'local:latest'), /ollama pull/);
+  assert.doesNotMatch(explainError('410 Gone', 'http://localhost:11434', 'local:latest'), /ollama pull/);
+  assert.doesNotMatch(explainError('410 model retired not found', 'http://localhost:11434', 'local:latest'), /ollama pull/);
+  assert.match(explainError('connect ECONNREFUSED', 'http://localhost:11434'), /Start Ollama/);
+  assert.equal(explainError('context_length_exceeded', 'host'), 'context_length_exceeded');
+  assert.ok(explainError('429 rate limit', 'host').endsWith('\nDetails: 429 rate limit'));
+  const friendly = explainError('401 Unauthorized', 'host');
+  assert.equal(explainError(friendly, 'host'), friendly);
+});
+
+test('usage-limit and unavailable guidance preserves retry diagnostics and is idempotent', () => {
+  for (const [original, action] of [
+    ['429: Usage limit exceeded.', /Check your account.*usage.*limits.*retrying/],
+    ['503: Service unavailable.', /Try again shortly.*server or proxy/],
+  ] as const) {
+    const message = explainError(original, 'http://localhost:11434');
+    assert.match(message, action);
+    assert.ok(message.endsWith(`\nDetails: ${original}`));
+    assert.equal(explainError(message, 'http://localhost:11434'), message);
+    assert.doesNotMatch(message, /ollama pull/);
+  }
+  assert.equal(explainError('400: context_length_exceeded', 'host'), '400: context_length_exceeded');
+});
+
+test('late discovery cannot erase a newer verified context, while fresh snapshots can invalidate it', async () => {
+  let loaded = false;
+  const fetcher: typeof fetch = async (input) => {
+    const path = new URL(String(input)).pathname;
+    if (path === '/api/tags') return Response.json({models: [local.tag]});
+    if (path === '/api/show') return Response.json(local.show);
+    if (path === '/api/ps') return Response.json({models: loaded
+      ? [{name: local.tag.name, digest: 'a', context_length: 65536}] : []});
+    if (path === '/api/generate') { loaded = true; return Response.json({done: true}); }
+    throw new Error('Unexpected endpoint');
+  };
+  const catalog = new Catalog('http://localhost:11434', fetcher);
+  await catalog.refresh();
+  const stale = catalog.fork();
+  await stale.refresh();
+  await catalog.prepare(local.tag.name);
+  catalog.adopt(stale);
+  assert.equal(catalog.models()[0].contextWindow, 65536);
+  catalog.guard(catalog.models()[0]);
+
+  loaded = false;
+  const fresh = catalog.fork();
+  await fresh.refresh();
+  catalog.adopt(fresh);
+  assert.throws(() => catalog.guard(catalog.models()[0]), /active context.*unknown/);
+});
+
+test('a load failure retains its cause instead of becoming unknown context, and clears after recovery', async () => {
+  let available = false;
+  let loaded = false;
+  const fetcher: typeof fetch = async (input) => {
+    const path = new URL(String(input)).pathname;
+    if (path === '/api/tags') return Response.json({models: [local.tag]});
+    if (path === '/api/show') return Response.json(local.show);
+    if (path === '/api/ps') return Response.json({models: loaded
+      ? [{name: local.tag.name, digest: 'a', context_length: 65536}] : []});
+    if (path === '/api/generate') {
+      if (!available) return Response.json({error: 'model not found'}, {status: 404});
+      loaded = true;
+      return Response.json({done: true});
+    }
+    throw new Error('Unexpected endpoint');
+  };
+  const catalog = new Catalog('http://localhost:11434', fetcher);
+  await catalog.refresh();
+  await assert.rejects(catalog.prepare(local.tag.name), {name: 'Error', message: /isn’t installed on this Ollama server/});
+  assert.throws(() => catalog.guard(catalog.models()[0]), /ollama pull local:latest/);
+  available = true;
+  await catalog.prepare(local.tag.name);
+  catalog.guard(catalog.models()[0]);
+});
+
+test('missing local models offer a pull command while Cloud aliases do not', async () => {
+  const catalog = new Catalog('http://localhost:11434', async () => Response.json({models: []}));
+  await catalog.refresh();
+  await assert.rejects(catalog.prepare('missing-local:latest'), error => {
+    assert.ok(error instanceof MissingModelError);
+    assert.match(error.message, /ollama pull missing-local:latest/);
+    assert.match(error.message, /After downloading, run \/reload in Pi/);
+    assert.equal(explainError(error.message, catalog.host), error.message);
+    return true;
+  });
+  for (const id of ['missing:cloud', 'gpt-oss:120b-cloud']) {
+    await assert.rejects(catalog.prepare(id), error => {
+      assert.ok(error instanceof MissingModelError);
+      assert.doesNotMatch(error.message, /ollama pull/);
+      return true;
+    });
+  }
+});
+
+test('connection loss blocks the cached context with a typed recovery error until preparation succeeds', async () => {
+  let connected = true;
+  const fetcher: typeof fetch = async input => {
+    if (!connected) throw new TypeError('fetch failed');
+    const path = new URL(String(input)).pathname;
+    if (path === '/api/tags') return Response.json({models: [local.tag]});
+    if (path === '/api/show') return Response.json(local.show);
+    if (path === '/api/ps') return Response.json({models: [{name: local.tag.name, digest: 'a', context_length: 65536}]});
+    throw new Error('Unexpected endpoint');
+  };
+  const catalog = new Catalog('http://localhost:11434', fetcher);
+  await catalog.refresh();
+  await catalog.prepare(local.tag.name);
+  const selected = catalog.models()[0];
+  connected = false;
+  await assert.rejects(catalog.prepare(local.tag.name), error => {
+    assert.ok(error instanceof OllamaConnectionError);
+    assert.match(error.message, /Start Ollama.*OLLAMA_HOST.*try again/);
+    assert.equal(explainError(error.message, catalog.host), error.message);
+    return true;
+  });
+  assert.equal(selected.contextWindow, 65536);
+  assert.throws(() => catalog.guard(selected), OllamaConnectionError);
+  connected = true;
+  await catalog.prepare(local.tag.name);
+  catalog.guard(selected);
+});

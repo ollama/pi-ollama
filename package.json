@@ -1,0 +1,24 @@
+{
+  "name": "@ollama/pi",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Ollama provider for Pi: local models and Ollama Cloud through your Ollama server.",
+  "type": "module",
+  "license": "MIT",
+  "files": ["index.ts", "src", "README.md", "LICENSE"],
+  "pi": {"extensions": ["./index.ts"]},
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "tsc --outDir .test-build && node --test .test-build/test/*.test.js"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "^1.5.2",
+    "@earendil-works/pi-ai": "^1.5.2"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.5.2",
+    "@earendil-works/pi-ai": "1.5.2",
+    "@types/node": "^22.0.0",
+    "typescript": "~5.9.3"
+  }
+}

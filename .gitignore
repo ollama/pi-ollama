@@ -1,0 +1,9 @@
+node_modules/
+.test-build/
+.DS_Store
+artifacts/
+scripts/
+.env
+.env.*
+.pi/
+**/__pycache__/

@@ -1,0 +1,299 @@
+import type { Api, Model } from '@earendil-works/pi-ai';
+import {explainError, MissingModelError, OllamaConnectionError} from './errors.ts';
+
+export const PROVIDER = 'ollama';
+export const DEFAULT_HOST = 'http://127.0.0.1:11434';
+export const DEFAULT_OUTPUT_TOKENS = 4096;
+const LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
+
+export interface Tag {
+  name: string;
+  digest?: string;
+  remote_host?: string;
+  remote_model?: string;
+}
+export interface Show {
+  capabilities?: string[];
+  thinking?: {values?: (string | boolean)[]; default?: string | boolean};
+  model_info?: Record<string, unknown>;
+  parameters?: string;
+  remote_model?: string;
+  remote_host?: string;
+}
+export interface Allocation {name: string; digest?: string; context_length?: number}
+export interface Entry {tag: Tag; show: Show}
+export type Fetch = typeof globalThis.fetch;
+interface SkippedModel {id: string; reason: string}
+interface AllocationSnapshot {models: Allocation[]; revision: number}
+
+export function serverURL(value = DEFAULT_HOST): string {
+  const url = new URL(value.includes('://') ? value : `http://${value}`);
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+    throw new Error('OLLAMA_HOST must be an HTTP(S) server address without credentials, query, or fragment.');
+  }
+  url.pathname = url.pathname.replace(/\/v1\/?$/, '').replace(/\/$/, '');
+  return url.href.replace(/\/$/, '');
+}
+
+export function thinkingMap(show: Show): Model<Api>['thinkingLevelMap'] {
+  const values = show.thinking?.values ?? [];
+  const map = Object.fromEntries(LEVELS.map(level => [level, null])) as NonNullable<Model<Api>['thinkingLevelMap']>;
+  if (values.includes(false)) map.off = 'none';
+  if (values.includes(true)) map.medium = 'medium';
+  for (const level of LEVELS) if (values.includes(level)) map[level] = level;
+  return map;
+}
+
+export function advertisedContext(show: Show): number | undefined {
+  const info = show.model_info ?? {};
+  const architecture = info['general.architecture'];
+  const declared = typeof architecture === 'string' ? info[`${architecture}.context_length`] : undefined;
+  if (Number.isSafeInteger(declared) && Number(declared) > 0) return Number(declared);
+  const candidates = Object.entries(info).filter(([key, value]) => key.endsWith('.context_length') && Number.isSafeInteger(value) && Number(value) > 0);
+  return candidates.length === 1 ? Number(candidates[0][1]) : undefined;
+}
+
+export function isCloud(entry: Entry): boolean {
+  return !!(entry.tag.remote_host || entry.tag.remote_model || entry.show.remote_host || entry.show.remote_model);
+}
+
+export function modelFrom(entry: Entry, host: string, allocation?: Allocation): Model<'openai-completions'> | undefined {
+  const capabilities = entry.show.capabilities ?? [];
+  if (!capabilities.includes('completion')) return undefined;
+  const maximum = advertisedContext(entry.show);
+  if (!maximum) return undefined;
+  const allocated = allocation && (!entry.tag.digest || !allocation.digest || entry.tag.digest === allocation.digest)
+    ? allocation.context_length : undefined;
+  const contextWindow = Number.isSafeInteger(allocated) && Number(allocated) > 0 ? Math.min(maximum, Number(allocated)) : maximum;
+  const map = thinkingMap(entry.show);
+  const vision = capabilities.includes('vision');
+  return {
+    id: entry.tag.name,
+    // Pi renders the model ID separately, so keep the extra picker label compact.
+    name: `${isCloud(entry) ? 'Cloud' : 'local'} · ${vision ? 'Vision' : 'Text only'}`,
+    provider: PROVIDER,
+    api: 'openai-completions',
+    baseUrl: `${host}/v1`,
+    input: vision ? ['text', 'image'] : ['text'],
+    reasoning: Object.values(map ?? {}).some(value => typeof value === 'string' && value !== 'none'),
+    thinkingLevelMap: map,
+    contextWindow,
+    maxTokens: Math.min(DEFAULT_OUTPUT_TOKENS, contextWindow),
+    // Provider compatibility, not a replacement for Pi's budgeting/compaction.
+    compat: {maxTokensField: 'max_tokens', supportsStore: false},
+    cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0},
+  };
+}
+
+export class OllamaHTTPError extends Error {
+  constructor(readonly status: number, readonly path: string, message: string) {
+    super(message);
+  }
+}
+
+export class Catalog {
+  host: string;
+  private entries: Entry[] = [];
+  private allocations: Allocation[] = [];
+  private allocationRevision = 0;
+  private allocationClock = {value: 0};
+  private shows = new Map<string, Show>();
+  private unavailable: SkippedModel[] = [];
+  private preparationErrors = new Map<string, Error>();
+  discoveryError?: Error;
+
+  constructor(host: string, private readonly request: Fetch = globalThis.fetch) {
+    this.host = serverURL(host);
+  }
+
+  fork(host = this.host): Catalog {
+    const next = new Catalog(host, this.request);
+    if (next.host === this.host) {
+      next.entries = this.entries;
+      next.allocations = this.allocations;
+      next.allocationRevision = this.allocationRevision;
+      next.allocationClock = this.allocationClock;
+      next.shows = new Map(this.shows);
+      next.unavailable = this.unavailable;
+    }
+    return next;
+  }
+
+  adopt(next: Catalog): void {
+    const sameHost = this.host === next.host;
+    if (!sameHost) this.preparationErrors.clear();
+    this.host = next.host;
+    this.entries = next.entries;
+    if (!sameHost || next.allocationRevision >= this.allocationRevision) {
+      this.allocations = next.allocations;
+      this.allocationRevision = next.allocationRevision;
+    }
+    this.allocationClock = next.allocationClock;
+    this.shows = next.shows;
+    this.unavailable = next.unavailable;
+    this.discoveryError = next.discoveryError;
+  }
+
+  async json<T>(path: string, data?: unknown, signal?: AbortSignal, timeout = 5000): Promise<T> {
+    const signals = [AbortSignal.timeout(timeout), ...(signal ? [signal] : [])];
+    let response: Response;
+    try {
+      response = await this.request(`${this.host}${path}`, {
+        ...(data === undefined ? {} : {method: 'POST', body: JSON.stringify(data), headers: {'Content-Type': 'application/json'}}),
+        signal: AbortSignal.any(signals),
+      });
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      throw new OllamaConnectionError(this.host, {cause: error});
+    }
+    if (!response.ok) {
+      // Never echo a full response body: it can contain unrelated server details.
+      throw new OllamaHTTPError(response.status, path, `Ollama returned HTTP ${response.status} for ${path}.`);
+    }
+    return await response.json() as T;
+  }
+
+  models(): Model<'openai-completions'>[] {
+    return this.entries.flatMap(entry => {
+      const model = modelFrom(entry, this.host, this.findAllocation(entry));
+      return model ? [model] : [];
+    });
+  }
+
+  discoveryNotice(): string | undefined {
+    const models = this.models();
+    const listed = new Set(models.map(model => model.id));
+    const skipped = [...this.unavailable, ...this.entries
+      .filter(entry => !listed.has(entry.tag.name))
+      .map(entry => ({id: entry.tag.name, reason: advertisedContext(entry.show)
+        ? 'no chat capability reported' : 'missing model metadata'}))]
+      .sort((a, b) => a.id.localeCompare(b.id));
+    if (!skipped.length) return undefined;
+    return `Ollama: ${models.length} model${models.length === 1 ? '' : 's'} available. Couldn’t list ${skipped.length} ${skipped.length === 1 ? 'entry' : 'entries'}:\n`
+      + skipped.map(model => `• ${model.id} — ${model.reason}`).join('\n');
+  }
+
+  entry(id: string): Entry | undefined { return this.entries.find(item => item.tag.name === id); }
+
+  private findAllocation(entry: Entry): Allocation | undefined {
+    const named = this.allocations.find(item => item.name === entry.tag.name);
+    if (named) return named;
+    // Ollama can keep reporting the original name after `ollama cp`. Reuse
+    // only one allocation with an identical manifest digest; never guess
+    // between runners with different context allocations.
+    if (!entry.tag.digest) return undefined;
+    const matching = this.allocations.filter(item => item.digest === entry.tag.digest);
+    return matching.length === 1 ? matching[0] : undefined;
+  }
+
+  allocation(id: string): number | undefined {
+    const entry = this.entry(id);
+    const allocated = entry && this.findAllocation(entry);
+    if (!entry || !allocated || (entry.tag.digest && allocated.digest && entry.tag.digest !== allocated.digest)) return undefined;
+    return Number.isSafeInteger(allocated.context_length) && Number(allocated.context_length) > 0 ? allocated.context_length : undefined;
+  }
+
+  private async readAllocations(signal?: AbortSignal): Promise<AllocationSnapshot> {
+    // Forks share this clock so a slow discovery pass cannot replace a newer
+    // selected-model check with an older /api/ps snapshot.
+    const revision = ++this.allocationClock.value;
+    const {models = []} = await this.json<{models?: Allocation[]}>('/api/ps', undefined, signal);
+    return {models, revision};
+  }
+
+  private applyAllocations(snapshot: AllocationSnapshot): void {
+    if (snapshot.revision < this.allocationRevision) return;
+    this.allocations = snapshot.models;
+    this.allocationRevision = snapshot.revision;
+  }
+
+  async refresh(host = this.host, signal?: AbortSignal): Promise<void> {
+    const target = serverURL(host);
+    if (target !== this.host) {
+      this.host = target; this.entries = []; this.allocations = []; this.shows.clear(); this.unavailable = [];
+      this.allocationRevision = 0; this.allocationClock = {value: 0};
+      this.preparationErrors.clear();
+    }
+    const tags = await this.json<{models?: Tag[]}>('/api/tags', undefined, signal);
+    const allocationSnapshot = await this.readAllocations(signal);
+    const pending = [...(tags.models ?? [])];
+    const entries: Entry[] = [];
+    const unavailable: SkippedModel[] = [];
+    // Bounded concurrency; metadata is cached by host/model/digest within this Pi process.
+    await Promise.all(Array.from({length: Math.min(4, pending.length)}, async () => {
+      while (pending.length) {
+        const tag = pending.shift()!;
+        const key = `${tag.name}:${tag.digest ?? ''}`;
+        let show = this.shows.get(key);
+        if (!show) {
+          try { show = await this.json<Show>('/api/show', {model: tag.name}, signal); }
+          catch (error) {
+            if (signal?.aborted) throw error;
+            // Tags can outlive a removed local model or a retired Cloud alias.
+            if (error instanceof OllamaHTTPError && [404, 410].includes(error.status)) {
+              unavailable.push({id: tag.name, reason: `model details unavailable (${error.status})`});
+              continue;
+            }
+            throw error;
+          }
+          this.shows.set(key, show);
+        }
+        entries.push({tag, show});
+      }
+    }));
+    if (signal?.aborted) throw signal.reason;
+    this.entries = entries.sort((a, b) => a.tag.name.localeCompare(b.tag.name));
+    this.applyAllocations(allocationSnapshot);
+    this.unavailable = unavailable;
+    this.discoveryError = undefined;
+  }
+
+  async prepare(id: string, signal?: AbortSignal): Promise<void> {
+    try {
+      await this.prepareModel(id, signal);
+      this.preparationErrors.delete(id);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const failure = error instanceof MissingModelError || error instanceof OllamaConnectionError ? error
+        : new Error(explainError(message, this.host), {cause: error});
+      this.preparationErrors.set(id, failure);
+      throw failure;
+    }
+  }
+
+  private async prepareModel(id: string, signal?: AbortSignal): Promise<void> {
+    const entry = this.entry(id);
+    if (!entry) {
+      // Known Cloud aliases and installed entries with unavailable metadata
+      // need model selection guidance, rather than a local download hint.
+      const local = !/(?:[:\-]cloud)$/i.test(id) && !this.unavailable.some(model => model.id === id);
+      throw new MissingModelError(id, this.host, local);
+    }
+    if (isCloud(entry)) return;
+    this.applyAllocations(await this.readAllocations(signal));
+    if (!this.allocation(id)) {
+      // Empty prompt loads only the selected installed model. Never pull models or generate text.
+      try {
+        await this.json('/api/generate', {model: id, prompt: '', stream: false}, signal, 60000);
+      } catch (error) {
+        if (error instanceof OllamaHTTPError && error.status === 404) throw new MissingModelError(id, this.host, true);
+        throw error;
+      }
+      this.applyAllocations(await this.readAllocations(signal));
+    }
+    if (!this.allocation(id)) throw new Error(`Ollama did not report an active context for "${id}". Check ollama ps before retrying.`);
+  }
+
+  guard(model: Model<Api>): void {
+    const preparationError = this.preparationErrors.get(model.id);
+    if (preparationError) throw preparationError;
+    const entry = this.entry(model.id);
+    if (!entry) throw new Error(`Ollama model "${model.id}" is unavailable. Use /model to choose an available model.`);
+    if (isCloud(entry)) return;
+    const actual = this.allocation(model.id);
+    if (!actual) throw new Error(`The active context for "${model.id}" is unknown. Check Ollama is running, then select the model again.`);
+    if (model.contextWindow > actual) {
+      throw new Error(`Pi is configured for ${model.contextWindow} context tokens, but Ollama allocated ${actual}. Set the model's contextWindow to ${actual}, or increase Ollama's allocation and select it again.`);
+    }
+  }
+}
