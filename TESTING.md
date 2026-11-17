@@ -6,7 +6,7 @@ all checks below. Use a scratch project for file edits and terminal commands.
 ## 1. Install and choose models
 
 ```sh
-git clone https://github.com/hoyyeva/pi-ollama.git
+git clone https://github.com/ollama/pi-ollama.git
 cd pi-ollama
 pi install "$PWD"
 ollama ls

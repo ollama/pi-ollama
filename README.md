@@ -9,7 +9,7 @@ You'll need Pi 1.5.2 and Ollama running with a model installed.
 ## Get started
 
 ```sh
-git clone https://github.com/hoyyeva/pi-ollama.git
+git clone https://github.com/ollama/pi-ollama.git
 cd pi-ollama
 pi install "$PWD"
 ollama ls
