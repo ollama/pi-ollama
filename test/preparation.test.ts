@@ -44,7 +44,6 @@ test('a prompt waits for an in-progress model load and uses its verified context
     },
   } as unknown as ExtensionContext;
   const pi = {
-    registerFlag() {},
     registerProvider(value: Provider<'openai-completions'>) { if (value.id === 'ollama') provider = value; },
     on(name: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<unknown>) { handlers.set(name, handler); },
     async setModel(model: Model<Api>) {

@@ -6,10 +6,9 @@ import {ollamaProvider} from './src/provider.ts';
 import {migrateLaunchModels} from './src/launch-migration.ts';
 import {promptCloudKey} from './src/key-input.ts';
 import {migrateCloudCredential} from './src/auth-migration.ts';
-import {hasCloudKey, launchFailure, rememberOllamaModel, selectForLaunch, wantsCloudMetadata} from './src/launch.ts';
+import {hasCloudKey, launchFailure, wantsCloudMetadata} from './src/launch.ts';
 
 export default async function ollama(pi: ExtensionAPI) {
-  pi.registerFlag('ollama', {type: 'boolean', default: false, description: 'Start with your saved Ollama model or choose one in Pi'});
   const migratedLaunchModels = await migrateLaunchModels(getAgentDir());
   await migrateCloudCredential(getAgentDir());
   const storedServer = readStoredCredential(PROVIDER);
@@ -88,19 +87,11 @@ export default async function ollama(pi: ExtensionAPI) {
         if (model) await pi.setModel(model);
       }
     }
-    if (event.reason === 'startup') {
-      try { await selectForLaunch(pi, ctx, provider); }
-      catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        if (ctx.mode !== 'tui') launchFailure(message);
-        ctx.ui.notify(message, 'error');
-      }
-    }
     if (ctx.mode !== 'tui' && ctx.model?.provider === PROVIDER && ctx.model.id.startsWith(CLOUD_PREFIX) && !hasCloudKey()) {
       launchFailure('Ollama Cloud needs an API key. Run /login ollama in Pi, or set OLLAMA_API_KEY.');
     }
     const failure = await prepareSelected(ctx);
-    if (failure && ctx.mode !== 'tui' && pi.getFlag('ollama')) launchFailure(failure.message);
+    if (failure && ctx.mode !== 'tui') launchFailure(failure.message);
     if (failure && ctx.mode === 'tui') ctx.ui.notify(failure.message, 'error');
     if (ctx.mode === 'tui' && (event.reason === 'startup' || event.reason === 'reload')) {
       const source = ctx.model?.id.startsWith(CLOUD_PREFIX) ? cloud : catalog;
@@ -114,17 +105,13 @@ export default async function ollama(pi: ExtensionAPI) {
   pi.on('model_select', async (_, ctx) => {
     const failure = await prepareSelected(ctx);
     if (failure && ctx.mode === 'tui') ctx.ui.notify(failure.message, 'error');
-    if (!failure && ctx.model?.provider === PROVIDER) {
-      await rememberOllamaModel(ctx.model.id).catch(error => { if (ctx.mode === 'tui') ctx.ui.notify(error.message, 'info'); });
-    }
   });
   pi.on('before_agent_start', async (event, ctx) => {
     hasSubmittedImages = event.messageType === 'user' && !!event.images?.length;
     // A user can submit while model_select is still loading context. Wait here;
     // model_select itself must stay reentrant when preparation updates metadata.
     while (preparing) await preparing;
-    const failure = await prepareSelected(ctx);
-    if (!failure && ctx.model?.provider === PROVIDER) await rememberOllamaModel(ctx.model.id).catch(() => {});
+    await prepareSelected(ctx);
   });
   pi.on('agent_end', (event, ctx) => {
     hasSubmittedImages = false;
