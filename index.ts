@@ -6,8 +6,10 @@ import {ollamaProvider} from './src/provider.ts';
 import {migrateLaunchModels} from './src/launch-migration.ts';
 import {promptCloudKey} from './src/key-input.ts';
 import {migrateCloudCredential} from './src/auth-migration.ts';
+import {hasCloudKey, launchFailure, rememberOllamaModel, selectForLaunch, wantsCloudMetadata} from './src/launch.ts';
 
 export default async function ollama(pi: ExtensionAPI) {
+  pi.registerFlag('ollama', {type: 'boolean', default: false, description: 'Start with your saved Ollama model or choose one in Pi'});
   const migratedLaunchModels = await migrateLaunchModels(getAgentDir());
   await migrateCloudCredential(getAgentDir());
   const storedServer = readStoredCredential(PROVIDER);
@@ -20,15 +22,16 @@ export default async function ollama(pi: ExtensionAPI) {
     catch (error) { source.discoveryError = error instanceof Error ? error : new Error(String(error)); }
   }
   await Promise.all([discover(catalog, cloudConfigured ? 1500 : 15000),
-    cloudConfigured ? discover(cloud, 15000) : Promise.resolve()]);
+    cloudConfigured || wantsCloudMetadata(process.argv) ? discover(cloud, 15000) : Promise.resolve()]);
   // Pi may strip unsupported images before provider dispatch. Track only this
   // submission so old images do not block later text prompts or model switches.
   let hasSubmittedImages = false;
   let uiContext: ExtensionContext | undefined;
-  pi.registerProvider(ollamaProvider(catalog, cloud, () => hasSubmittedImages, async interaction => {
+  const provider = ollamaProvider(catalog, cloud, () => hasSubmittedImages, async interaction => {
     if (uiContext?.mode === 'tui' && uiContext.hasUI) return promptCloudKey(uiContext, interaction.signal);
     return interaction.prompt({type: 'secret', message: 'Ollama API key'});
-  }, storedServer?.type === 'api_key' ? storedServer.env : undefined));
+  }, storedServer?.type === 'api_key' ? storedServer.env : undefined);
+  pi.registerProvider(provider);
 
   let preparing: Promise<void> | undefined;
   async function prepareSelected(ctx: ExtensionContext) {
@@ -85,7 +88,19 @@ export default async function ollama(pi: ExtensionAPI) {
         if (model) await pi.setModel(model);
       }
     }
+    if (event.reason === 'startup') {
+      try { await selectForLaunch(pi, ctx, provider); }
+      catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (ctx.mode !== 'tui') launchFailure(message);
+        ctx.ui.notify(message, 'error');
+      }
+    }
+    if (ctx.mode !== 'tui' && ctx.model?.provider === PROVIDER && ctx.model.id.startsWith(CLOUD_PREFIX) && !hasCloudKey()) {
+      launchFailure('Ollama Cloud needs an API key. Run /login ollama in Pi, or set OLLAMA_API_KEY.');
+    }
     const failure = await prepareSelected(ctx);
+    if (failure && ctx.mode !== 'tui' && pi.getFlag('ollama')) launchFailure(failure.message);
     if (failure && ctx.mode === 'tui') ctx.ui.notify(failure.message, 'error');
     if (ctx.mode === 'tui' && (event.reason === 'startup' || event.reason === 'reload')) {
       const source = ctx.model?.id.startsWith(CLOUD_PREFIX) ? cloud : catalog;
@@ -99,15 +114,23 @@ export default async function ollama(pi: ExtensionAPI) {
   pi.on('model_select', async (_, ctx) => {
     const failure = await prepareSelected(ctx);
     if (failure && ctx.mode === 'tui') ctx.ui.notify(failure.message, 'error');
+    if (!failure && ctx.model?.provider === PROVIDER) {
+      await rememberOllamaModel(ctx.model.id).catch(error => { if (ctx.mode === 'tui') ctx.ui.notify(error.message, 'info'); });
+    }
   });
   pi.on('before_agent_start', async (event, ctx) => {
     hasSubmittedImages = event.messageType === 'user' && !!event.images?.length;
     // A user can submit while model_select is still loading context. Wait here;
     // model_select itself must stay reentrant when preparation updates metadata.
     while (preparing) await preparing;
-    await prepareSelected(ctx);
+    const failure = await prepareSelected(ctx);
+    if (!failure && ctx.model?.provider === PROVIDER) await rememberOllamaModel(ctx.model.id).catch(() => {});
   });
-  pi.on('agent_end', () => { hasSubmittedImages = false; });
+  pi.on('agent_end', (event, ctx) => {
+    hasSubmittedImages = false;
+    const last = [...event.messages].reverse().find(message => message.role === 'assistant');
+    if (!ctx.hasUI && last?.role === 'assistant' && last.provider === PROVIDER && last.stopReason === 'error') process.exitCode = 1;
+  });
   pi.on('message_end', event => {
     const message = event.message;
     if (message.role !== 'assistant' || ![PROVIDER, CLOUD_PROVIDER].includes(message.provider) || message.stopReason !== 'error') return;

@@ -16,6 +16,10 @@ pi
 
 That's a one-time install. Afterward, just run `pi`.
 
+Run `pi --ollama` to choose an Ollama model inside Pi. Next time, it reuses your
+last Ollama choice. Plain `pi` keeps your usual default, and `pi --continue`
+resumes the conversation with its saved model.
+
 If you previously used `ollama launch pi`, the plugin migrates its old config
 automatically and keeps a backup. Your manual models and Pi defaults stay in place.
 
@@ -32,6 +36,10 @@ You don't need to install or run Ollama for Cloud.
 
 For scripts, the plugin also reads `OLLAMA_API_KEY`. Cloud models use IDs such
 as `ollama/cloud/glm-5.3-flash`.
+
+```sh
+pi --model ollama/cloud/glm-5.3-flash -p "Explain this project"
+```
 
 ### Local models
 
