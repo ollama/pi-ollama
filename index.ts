@@ -1,16 +1,17 @@
 import type {ExtensionAPI, ExtensionContext} from '@earendil-works/pi-coding-agent';
 import {getAgentDir, readStoredCredential} from '@earendil-works/pi-coding-agent';
-import {Catalog, CLOUD_HOST, CLOUD_PROVIDER, DEFAULT_HOST, PROVIDER, isCloud, serverURL} from './src/catalog.ts';
+import {Catalog, CLOUD_HOST, CLOUD_PREFIX, CLOUD_PROVIDER, DEFAULT_HOST, PROVIDER, cloudModelId, isCloud, serverURL} from './src/catalog.ts';
 import {explainError, explainCloudError, MissingModelError, OllamaConnectionError} from './src/errors.ts';
 import {ollamaProvider} from './src/provider.ts';
 import {migrateLaunchModels} from './src/launch-migration.ts';
 import {promptCloudKey} from './src/key-input.ts';
+import {migrateCloudCredential} from './src/auth-migration.ts';
 
 export default async function ollama(pi: ExtensionAPI) {
+  await migrateCloudCredential(getAgentDir());
   const storedServer = readStoredCredential(PROVIDER);
   const storedHost = storedServer?.type === 'api_key' ? storedServer.env?.OLLAMA_HOST : undefined;
-  const storedCloud = readStoredCredential(CLOUD_PROVIDER);
-  const cloudConfigured = !!(process.env.OLLAMA_API_KEY || (storedCloud?.type === 'api_key' && storedCloud.key));
+  const cloudConfigured = !!(process.env.OLLAMA_API_KEY || (storedServer?.type === 'api_key' && storedServer.key));
   const catalog = new Catalog(serverURL(process.env.OLLAMA_HOST || (typeof storedHost === 'string' ? storedHost : DEFAULT_HOST)));
   const cloud = new Catalog(CLOUD_HOST, globalThis.fetch, true);
   async function discover(source: Catalog, timeout: number) {
@@ -24,16 +25,15 @@ export default async function ollama(pi: ExtensionAPI) {
   // submission so old images do not block later text prompts or model switches.
   let hasSubmittedImages = false;
   let uiContext: ExtensionContext | undefined;
-  pi.registerProvider(ollamaProvider(catalog, () => hasSubmittedImages));
-  pi.registerProvider(ollamaProvider(cloud, () => hasSubmittedImages, async interaction => {
+  pi.registerProvider(ollamaProvider(catalog, cloud, () => hasSubmittedImages, async interaction => {
     if (uiContext?.mode === 'tui' && uiContext.hasUI) return promptCloudKey(uiContext, interaction.signal);
     return interaction.prompt({type: 'secret', message: 'Ollama API key'});
-  }));
+  }, storedServer?.type === 'api_key' ? storedServer.env : undefined));
 
   let preparing: Promise<void> | undefined;
   async function prepareSelected(ctx: ExtensionContext) {
     const selected = ctx.model;
-    const source = selected?.provider === PROVIDER ? catalog : selected?.provider === CLOUD_PROVIDER ? cloud : undefined;
+    const source = selected?.provider === PROVIDER ? selected.id.startsWith(CLOUD_PREFIX) ? cloud : catalog : undefined;
     if (!source || !selected || preparing) return;
     let finish!: () => void;
     preparing = new Promise<void>(resolve => { finish = resolve; });
@@ -67,6 +67,14 @@ export default async function ollama(pi: ExtensionAPI) {
   pi.on('session_start', async (event, ctx) => {
     uiContext = ctx;
     hasSubmittedImages = false;
+    // Old sessions keep their history; replace only the retired provider selection.
+    const previous = ctx.sessionManager?.getBranch().slice().reverse().find(entry => entry.type === 'model_change');
+    const modelOverride = process.argv.some(arg => ['--model', '--provider', '-m'].includes(arg) || /^--(?:model|provider)=/.test(arg));
+    if (previous?.type === 'model_change' && previous.provider === CLOUD_PROVIDER
+      && !modelOverride) {
+      const replacement = ctx.modelRegistry.find(PROVIDER, cloudModelId(previous.modelId));
+      if (replacement) await pi.setModel(replacement);
+    }
     if (migratedLaunchModels) {
       // Pi may have selected a model from its pre-migration snapshot. Refresh
       // all its metadata, not only context, before preparing the first request.
@@ -80,11 +88,11 @@ export default async function ollama(pi: ExtensionAPI) {
     const failure = await prepareSelected(ctx);
     if (failure && ctx.mode === 'tui') ctx.ui.notify(failure.message, 'error');
     if (ctx.mode === 'tui' && (event.reason === 'startup' || event.reason === 'reload')) {
-      const source = ctx.model?.provider === CLOUD_PROVIDER ? cloud : catalog;
+      const source = ctx.model?.id.startsWith(CLOUD_PREFIX) ? cloud : catalog;
       const notice = source.discoveryNotice();
       if (notice) ctx.ui.notify(notice, 'info');
-      if (!ctx.model && catalog.discoveryError && !cloudConfigured) {
-        ctx.ui.notify('Use /login and choose Ollama server or Ollama Cloud to connect.', 'info');
+      if ((!ctx.model || ctx.model.provider === 'unknown') && catalog.discoveryError && !cloudConfigured) {
+        ctx.ui.notify('Use /login ollama to connect to Ollama Cloud. No Ollama server is needed.', 'info');
       }
     }
   });
@@ -104,7 +112,7 @@ export default async function ollama(pi: ExtensionAPI) {
     const message = event.message;
     if (message.role !== 'assistant' || ![PROVIDER, CLOUD_PROVIDER].includes(message.provider) || message.stopReason !== 'error') return;
     const original = message.errorMessage ?? 'Unknown Ollama request error';
-    const source = message.provider === CLOUD_PROVIDER ? cloud : catalog;
+    const source = message.model.startsWith(CLOUD_PREFIX) || message.provider === CLOUD_PROVIDER ? cloud : catalog;
     const entry = source.entry(message.model);
     const errorMessage = source.directCloud ? explainCloudError(original)
       : explainError(original, source.host, entry && !isCloud(entry) ? message.model : undefined);

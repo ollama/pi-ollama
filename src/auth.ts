@@ -1,12 +1,8 @@
-import {setTimeout as delay} from 'node:timers/promises';
 import type {ProviderAuth, ProviderAuthInteraction} from '@earendil-works/pi-ai';
-import {CLOUD_HOST, type Fetch, serverURL} from './catalog.ts';
-import {OllamaConnectionError} from './errors.ts';
-
-interface Account {signedIn: boolean; signinURL?: string}
+import {CLOUD_HOST, type Fetch} from './catalog.ts';
 
 /** Read account state; never include account responses or credentials in errors. */
-export async function account(host: string, signal: AbortSignal, key?: string, request: Fetch = globalThis.fetch): Promise<Account> {
+export async function account(host: string, signal: AbortSignal, key: string, request: Fetch = globalThis.fetch): Promise<void> {
   let response: Response;
   try {
     response = await request(`${host}/api/me`, {
@@ -17,20 +13,16 @@ export async function account(host: string, signal: AbortSignal, key?: string, r
     });
   } catch (error) {
     if (signal.aborted) throw error;
-    throw key ? new Error('Cannot reach Ollama Cloud. Check your connection and try again.')
-      : new OllamaConnectionError(host);
+    throw new Error('Cannot reach Ollama Cloud. Check your connection and try again.');
   }
   if (response.status === 401) {
-    if (key) throw new Error('Ollama Cloud rejected the API key. Check the key and try again.');
-    const data = await accountData(response) as {signin_url?: unknown};
-    return {signedIn: false, signinURL: typeof data.signin_url === 'string' ? data.signin_url : undefined};
+    throw new Error('Ollama Cloud rejected the API key. Check the key and try again.');
   }
   if (!response.ok) throw new Error(`Ollama account check failed (HTTP ${response.status}). Try again shortly.`);
   const data = await accountData(response) as {name?: unknown; Name?: unknown};
   // The local API normalizes account fields; direct Cloud returns Go field names.
   const name = data.name ?? data.Name;
   if (typeof name !== 'string' || !name) throw new Error('Ollama did not confirm the account. Try signing in again.');
-  return {signedIn: true};
 }
 
 async function accountData(response: Response): Promise<unknown> {
@@ -39,39 +31,6 @@ async function accountData(response: Response): Promise<unknown> {
     if (data && typeof data === 'object' && !Array.isArray(data)) return data;
   } catch { /* Keep response fragments out of errors. */ }
   throw new Error('Ollama returned an invalid account response. Try again shortly.');
-}
-
-export function trustedSigninURL(value?: string): string {
-  try {
-    const url = new URL(value ?? '');
-    if (url.origin === CLOUD_HOST && url.pathname === '/connect' && !url.username && !url.password && !url.hash) return url.href;
-  } catch { /* Report a fixed message, never the supplied URL. */ }
-  throw new Error('Ollama did not provide a valid sign-in link. Run ollama signin on the Ollama server, then try again.');
-}
-
-export function serverAuth(host: () => string, request: Fetch = globalThis.fetch): ProviderAuth {
-  return {apiKey: {
-    name: 'Sign in through your Ollama server',
-    async login(interaction: ProviderAuthInteraction) {
-      const target = serverURL(host());
-      let state = await account(target, interaction.signal, undefined, request);
-      if (!state.signedIn) {
-        const url = trustedSigninURL(state.signinURL);
-        interaction.notify({type: 'auth_url', url, instructions: 'Sign in in your browser, then return to Pi. Press Escape to cancel.'});
-        interaction.notify({type: 'progress', message: 'Waiting for Ollama sign-in…'});
-        const deadline = Date.now() + 180000;
-        while (!state.signedIn) {
-          await delay(1500, undefined, {signal: interaction.signal});
-          state = await account(target, interaction.signal, undefined, request);
-          if (Date.now() >= deadline && !state.signedIn) throw new Error('Ollama sign-in timed out. Run /login ollama to try again.');
-        }
-      }
-      interaction.notify({type: 'info', message: 'Ollama is connected. Choose a model with /model.'});
-      // The server owns its sign-in. Pi stores only the selected server address.
-      return {type: 'api_key', env: {OLLAMA_HOST: target}};
-    },
-    async resolve() { return {auth: {apiKey: 'ollama'}, source: 'Ollama server'}; },
-  }};
 }
 
 export function checkedKey(value: string): string {

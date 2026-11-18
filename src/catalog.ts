@@ -4,6 +4,8 @@ import {explainError, MissingModelError, OllamaConnectionError} from './errors.t
 export const PROVIDER = 'ollama';
 export const CLOUD_PROVIDER = 'ollama-cloud';
 export const CLOUD_HOST = 'https://ollama.com';
+export const CLOUD_PREFIX = 'cloud/';
+export function cloudModelId(id: string): string { return CLOUD_PREFIX + id; }
 export const DEFAULT_HOST = 'http://127.0.0.1:11434';
 export const DEFAULT_OUTPUT_TOKENS = 4096;
 const LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
@@ -108,7 +110,7 @@ export class Catalog {
     this.host = serverURL(host);
   }
 
-  get provider(): string { return this.directCloud ? CLOUD_PROVIDER : PROVIDER; }
+  get provider(): string { return PROVIDER; }
 
   fork(host = this.host): Catalog {
     const next = new Catalog(host, this.request, this.directCloud);
@@ -160,13 +162,15 @@ export class Catalog {
   models(): Model<'openai-completions'>[] {
     return this.entries.flatMap(entry => {
       const model = modelFrom(entry, this.host, this.findAllocation(entry), this.provider);
-      return model ? [model] : [];
+      if (!model) return [];
+      return [{...model, id: this.directCloud ? cloudModelId(model.id) : model.id,
+        name: !this.directCloud && isCloud(entry) ? model.name.replace('Cloud', 'Cloud via server') : model.name}];
     });
   }
 
   discoveryNotice(): string | undefined {
     const models = this.models();
-    const listed = new Set(models.map(model => model.id));
+    const listed = new Set(models.map(model => this.directCloud ? model.id.slice(CLOUD_PREFIX.length) : model.id));
     const skipped = [...this.unavailable, ...this.entries
       .filter(entry => !listed.has(entry.tag.name))
       .map(entry => ({id: entry.tag.name, reason: advertisedContext(entry.show)
@@ -177,7 +181,10 @@ export class Catalog {
       + skipped.map(model => `• ${model.id} — ${model.reason}`).join('\n');
   }
 
-  entry(id: string): Entry | undefined { return this.entries.find(item => item.tag.name === id); }
+  entry(id: string): Entry | undefined {
+    const native = this.directCloud && id.startsWith(CLOUD_PREFIX) ? id.slice(CLOUD_PREFIX.length) : id;
+    return this.entries.find(item => item.tag.name === native);
+  }
 
   private findAllocation(entry: Entry): Allocation | undefined {
     const named = this.allocations.find(item => item.name === entry.tag.name);

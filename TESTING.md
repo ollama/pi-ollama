@@ -9,23 +9,20 @@ all checks below. Use a scratch project for file edits and terminal commands.
 git clone https://github.com/ollama/pi-ollama.git
 cd pi-ollama
 pi install "$PWD"
-ollama ls
 pi
 ```
 
-Open `/model`. Choose an installed local model and send:
+Run `/login ollama`. Expected: one Ollama provider and a hidden API-key field,
+without requiring an Ollama server. Create a key at https://ollama.com/settings/keys
+and paste it into the field. Open `/model`, choose a model whose ID starts with
+`cloud/`, and send:
 
 ```text
 Reply READY.
 ```
 
-Repeat with an available Cloud model through the server. If it requires sign-in,
-run `/login ollama` in Pi, finish in your browser, then resend the prompt.
-
-For direct Cloud, start Pi with the Ollama server unavailable and run
-`/login ollama-cloud`. Create an API key at https://ollama.com/settings/keys and
-paste it into the masked field. Open `/model`, choose an Ollama Cloud model,
-and send `Reply READY.` No Ollama installation or local sign-in is required.
+Repeat with the Ollama server unavailable. No Ollama installation or local
+sign-in is required for Cloud. Local and Cloud models share one Ollama provider.
 Pi may report that the provider has no default model after first sign-in;
 choose one with `/model` to continue.
 
@@ -33,6 +30,10 @@ Exit Pi and run `pi --continue` from the same directory, without setting
 `OLLAMA_API_KEY`. Expected: the stored key works and the conversation continues.
 Check that the key was never visible in the terminal. Existing defaults should
 stay unchanged. Never include keys or account details in a test report.
+
+With Ollama running, repeat `Reply READY.` with an installed local model.
+It should work without a Cloud key, and also when a Cloud key is saved.
+Cloud keys must not be forwarded to the Ollama server.
 
 ## 2. Images
 
@@ -44,10 +45,10 @@ pi --model ollama/qwen3.6:27b @/absolute/path/test.png "Describe the shapes and 
 ```
 
 Replace the example model ID and image path with ones available on your machine.
-Repeat with an installed Cloud Vision model, for example:
+Repeat with a direct Cloud Vision model, for example:
 
 ```sh
-pi --model ollama/glm-5.3-flash:cloud @/absolute/path/test.png "Describe the shapes and colors in this image."
+pi --model ollama/cloud/glm-5.3-flash @/absolute/path/test.png "Describe the shapes and colors in this image."
 ```
 
 Expected: the answer matches the actual image. Use a different image on each
@@ -174,10 +175,11 @@ ollama signout
 ```
 
 Send a Cloud prompt through that server in Pi. Expected: an authentication error
-suggesting `/login ollama`. Run that command in Pi and complete browser sign-in.
+suggesting `ollama signin` on the server, or `/login ollama` for direct Cloud.
+Run `ollama signin` on that test server and finish in your browser.
 Resend the prompt in the same conversation. Expected: a normal response.
 
-For direct Cloud, enter an invalid API key with `/login ollama-cloud` in a
+For direct Cloud, enter an invalid API key with `/login ollama` in a
 scratch Pi profile. Expected: the key stays hidden, Pi says to check it and try
 again, and the failed key is not saved. Repeat with a valid key, choose a Cloud
 model with `/model`, and send a prompt. Do not revoke or replace a shared key
