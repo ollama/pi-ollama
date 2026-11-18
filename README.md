@@ -2,27 +2,42 @@
 
 Use local and Cloud Ollama models in Pi. Still an early prototype.
 
-## Prerequisites
-
-You'll need Pi 1.5.2 and Ollama running with a model installed.
-
 ## Get started
+
+With Pi 1.5.2 installed:
 
 ```sh
 git clone https://github.com/ollama/pi-ollama.git
 cd pi-ollama
 pi install "$PWD"
-ollama ls
 pi
 ```
 
-In Pi, open `/model` and choose an Ollama model. The picker labels models as
-local or Cloud, and Vision or Text only. No manual `models.json` needed.
+That's a one-time install. Afterward, just run `pi`.
 
-For Cloud models, sign in on the Ollama server if needed:
+### Through your Ollama server
 
-```sh
-ollama signin
+Keep Ollama running and open `/model` in Pi to choose an installed model.
+For Cloud through that server, sign in from Pi:
+
+```text
+/login ollama
 ```
 
-Then choose a Cloud model in Pi with `/model`. The plugin uses your Ollama sign-in.
+It reuses your existing Ollama sign-in, or opens your browser if you need to
+sign in. Then choose a model with `/model`.
+
+### Cloud with an API key
+
+You can use Cloud without installing or running Ollama:
+
+```text
+/login ollama-cloud
+```
+
+Create a key at [ollama.com/settings/keys](https://ollama.com/settings/keys),
+paste it into the hidden field, then choose an Ollama Cloud model with `/model`.
+Pi remembers the key. For scripts, this connection also reads `OLLAMA_API_KEY`.
+
+The model picker labels models as local or Cloud, and Vision or Text only.
+No manual `models.json` needed.

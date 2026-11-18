@@ -19,8 +19,20 @@ Open `/model`. Choose an installed local model and send:
 Reply READY.
 ```
 
-Repeat with an available Cloud model. If Cloud requires sign-in, run
-`ollama signin` on the Ollama server, then resend the prompt in Pi.
+Repeat with an available Cloud model through the server. If it requires sign-in,
+run `/login ollama` in Pi, finish in your browser, then resend the prompt.
+
+For direct Cloud, start Pi with the Ollama server unavailable and run
+`/login ollama-cloud`. Create an API key at https://ollama.com/settings/keys and
+paste it into the masked field. Open `/model`, choose an Ollama Cloud model,
+and send `Reply READY.` No Ollama installation or local sign-in is required.
+Pi may report that the provider has no default model after first sign-in;
+choose one with `/model` to continue.
+
+Exit Pi and run `pi --continue` from the same directory, without setting
+`OLLAMA_API_KEY`. Expected: the stored key works and the conversation continues.
+Check that the key was never visible in the terminal. Existing defaults should
+stay unchanged. Never include keys or account details in a test report.
 
 ## 2. Images
 
@@ -161,14 +173,15 @@ On your own Ollama test server, sign out:
 ollama signout
 ```
 
-Send a Cloud prompt in Pi. Expected: an authentication error suggesting sign-in.
-Then run:
+Send a Cloud prompt through that server in Pi. Expected: an authentication error
+suggesting `/login ollama`. Run that command in Pi and complete browser sign-in.
+Resend the prompt in the same conversation. Expected: a normal response.
 
-```sh
-ollama signin
-```
-
-Resend the prompt in the same Pi conversation. Expected: a normal response.
+For direct Cloud, enter an invalid API key with `/login ollama-cloud` in a
+scratch Pi profile. Expected: the key stays hidden, Pi says to check it and try
+again, and the failed key is not saved. Repeat with a valid key, choose a Cloud
+model with `/model`, and send a prompt. Do not revoke or replace a shared key
+just to test an error.
 
 For connection recovery, stop your own Ollama test server and send a prompt.
 Expected: connection guidance naming the server address. Restart that server and

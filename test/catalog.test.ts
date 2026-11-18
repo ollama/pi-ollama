@@ -137,7 +137,7 @@ test('selected-model preparation loads only that model with no prompt generation
 });
 
 test('errors give route-appropriate recovery and preserve overflow/retry diagnostics', () => {
-  assert.match(explainError('401 Unauthorized', 'http://localhost:11434'), /ollama signin/);
+  assert.match(explainError('401 Unauthorized', 'http://localhost:11434'), /\/login ollama/);
   assert.match(explainError("404 model 'gone' not found", 'http://localhost:11434'), /\/model/);
   assert.match(explainError("404 model 'gone' not found", 'http://localhost:11434', 'local:latest'), /ollama pull local:latest/);
   assert.doesNotMatch(explainError('401 Unauthorized', 'http://localhost:11434', 'local:latest'), /ollama pull/);

@@ -25,7 +25,7 @@ export class UnsupportedImagesError extends Error {
 export function explainError(message: string, host: string, localModel?: string): string {
   if (/^(Model ".*" (?:isn’t installed on this Ollama server|cannot read images)\.|Ollama rejected authentication\.|Ollama denied access\.|Ollama reached a usage or rate limit |Ollama is temporarily unavailable |The Ollama model is unavailable on |Cannot connect to Ollama at )/.test(message)) return message;
   if (/\b401\b|unauthorized/i.test(message)) {
-    return `Ollama rejected authentication. Check server or proxy credentials. For Cloud through this server, run ollama signin on the Ollama server.\nDetails: ${message}`;
+    return `Ollama rejected authentication. Run /login ollama in Pi to sign in through the configured Ollama server.\nDetails: ${message}`;
   }
   if (/\b403\b|forbidden/i.test(message)) {
     return `Ollama denied access. Check the account's access to this model and the selected Ollama server.\nDetails: ${message}`;
@@ -45,4 +45,18 @@ export function explainError(message: string, host: string, localModel?: string)
   }
   // Leave other diagnostics, including overflow signals, to Pi's native recovery.
   return message;
+}
+
+export function explainCloudError(message: string): string {
+  if (/^Ollama Cloud rejected the API key\./.test(message)) return message;
+  if (/\b401\b|unauthorized/i.test(message)) {
+    return `Ollama Cloud rejected the API key. Run /login ollama-cloud in Pi, or update OLLAMA_API_KEY.\nDetails: ${message}`;
+  }
+  if (/\b404\b|model .+not found/i.test(message)) {
+    return `The Ollama Cloud model is unavailable. Use /model to choose an available Cloud model.\nDetails: ${message}`;
+  }
+  if (/ECONNREFUSED|connection error|fetch failed|connect ETIMEDOUT/i.test(message)) {
+    return `Cannot reach Ollama Cloud. Check your connection and try again.\nDetails: ${message}`;
+  }
+  return explainError(message, 'https://ollama.com');
 }

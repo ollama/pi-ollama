@@ -1,44 +1,58 @@
 import type {ExtensionAPI, ExtensionContext} from '@earendil-works/pi-coding-agent';
-import {getAgentDir} from '@earendil-works/pi-coding-agent';
-import {Catalog, DEFAULT_HOST, PROVIDER, isCloud, serverURL} from './src/catalog.ts';
-import {explainError, MissingModelError, OllamaConnectionError} from './src/errors.ts';
+import {getAgentDir, readStoredCredential} from '@earendil-works/pi-coding-agent';
+import {Catalog, CLOUD_HOST, CLOUD_PROVIDER, DEFAULT_HOST, PROVIDER, isCloud, serverURL} from './src/catalog.ts';
+import {explainError, explainCloudError, MissingModelError, OllamaConnectionError} from './src/errors.ts';
 import {ollamaProvider} from './src/provider.ts';
 import {migrateLaunchModels} from './src/launch-migration.ts';
+import {promptCloudKey} from './src/key-input.ts';
 
 export default async function ollama(pi: ExtensionAPI) {
-  const catalog = new Catalog(serverURL(process.env.OLLAMA_HOST || DEFAULT_HOST));
-  try { await catalog.refresh(undefined, AbortSignal.timeout(15000)); }
-  catch (error) {
-    catalog.discoveryError = error instanceof Error ? error : new Error(String(error));
-    // A fresh profile has no model to select when discovery fails. Give a useful
-    // setup diagnostic without modifying other providers or swallowing the failure.
-    console.error(`[Ollama] ${explainError(catalog.discoveryError.message, catalog.host)}`);
+  const storedServer = readStoredCredential(PROVIDER);
+  const storedHost = storedServer?.type === 'api_key' ? storedServer.env?.OLLAMA_HOST : undefined;
+  const storedCloud = readStoredCredential(CLOUD_PROVIDER);
+  const cloudConfigured = !!(process.env.OLLAMA_API_KEY || (storedCloud?.type === 'api_key' && storedCloud.key));
+  const catalog = new Catalog(serverURL(process.env.OLLAMA_HOST || (typeof storedHost === 'string' ? storedHost : DEFAULT_HOST)));
+  const cloud = new Catalog(CLOUD_HOST, globalThis.fetch, true);
+  async function discover(source: Catalog, timeout: number) {
+    try { await source.refresh(undefined, AbortSignal.timeout(timeout)); }
+    catch (error) { source.discoveryError = error instanceof Error ? error : new Error(String(error)); }
   }
+  await Promise.all([discover(catalog, cloudConfigured ? 1500 : 15000),
+    cloudConfigured ? discover(cloud, 15000) : Promise.resolve()]);
   const migratedLaunchModels = !catalog.discoveryError && await migrateLaunchModels(getAgentDir());
   // Pi may strip unsupported images before provider dispatch. Track only this
   // submission so old images do not block later text prompts or model switches.
   let hasSubmittedImages = false;
+  let uiContext: ExtensionContext | undefined;
   pi.registerProvider(ollamaProvider(catalog, () => hasSubmittedImages));
+  pi.registerProvider(ollamaProvider(cloud, () => hasSubmittedImages, async interaction => {
+    if (uiContext?.mode === 'tui' && uiContext.hasUI) return promptCloudKey(uiContext, interaction.signal);
+    return interaction.prompt({type: 'secret', message: 'Ollama API key'});
+  }));
 
   let preparing: Promise<void> | undefined;
   async function prepareSelected(ctx: ExtensionContext) {
     const selected = ctx.model;
-    if (selected?.provider !== PROVIDER || preparing) return;
+    const source = selected?.provider === PROVIDER ? catalog : selected?.provider === CLOUD_PROVIDER ? cloud : undefined;
+    if (!source || !selected || preparing) return;
     let finish!: () => void;
     preparing = new Promise<void>(resolve => { finish = resolve; });
     try {
       const host = serverURL(selected.baseUrl);
-      if (host !== catalog.host || !catalog.entry(selected.id)) {
-        await catalog.refresh(host, AbortSignal.timeout(15000));
+      // The provider's request guard reports an invalid Cloud endpoint normally,
+      // before a real API key could be sent to a different host.
+      if (source.directCloud && host !== CLOUD_HOST) return;
+      if (host !== source.host || !source.entry(selected.id)) {
+        await source.refresh(host, AbortSignal.timeout(15000));
       }
       if (ctx.hasUI) ctx.ui.setStatus('ollama', 'Checking Ollama context…');
-      await catalog.prepare(selected.id, AbortSignal.timeout(65000));
+      await source.prepare(selected.id, AbortSignal.timeout(65000));
       // Recompose the discovered metadata through Pi so manual models.json
       // overrides retain precedence. No default, auth, or models file is written.
-      await ctx.modelRegistry.refresh({providers: [PROVIDER], allowNetwork: false});
-      const refreshed = ctx.modelRegistry.find(PROVIDER, selected.id);
-      if (refreshed && refreshed.contextWindow !== selected.contextWindow) await pi.setModel(refreshed);
-      catalog.guard(refreshed ?? selected);
+      await ctx.modelRegistry.refresh({providers: [source.provider], allowNetwork: false});
+      const refreshed = ctx.modelRegistry.find(source.provider, selected.id);
+      if (refreshed && refreshed.contextWindow !== selected.contextWindow && ctx.model?.provider === selected.provider && ctx.model.id === selected.id) await pi.setModel(refreshed);
+      source.guard(refreshed ?? selected);
     } catch (error) {
       // The request guard retains this expected failure. Let it produce Pi's
       // normal request error instead of also reporting an extension stack.
@@ -51,6 +65,7 @@ export default async function ollama(pi: ExtensionAPI) {
     }
   }
   pi.on('session_start', async (event, ctx) => {
+    uiContext = ctx;
     hasSubmittedImages = false;
     if (migratedLaunchModels) {
       // Pi may have selected a model from its pre-migration snapshot. Refresh
@@ -65,8 +80,12 @@ export default async function ollama(pi: ExtensionAPI) {
     const failure = await prepareSelected(ctx);
     if (failure && ctx.mode === 'tui') ctx.ui.notify(failure.message, 'error');
     if (ctx.mode === 'tui' && (event.reason === 'startup' || event.reason === 'reload')) {
-      const notice = catalog.discoveryNotice();
+      const source = ctx.model?.provider === CLOUD_PROVIDER ? cloud : catalog;
+      const notice = source.discoveryNotice();
       if (notice) ctx.ui.notify(notice, 'info');
+      if (!ctx.model && catalog.discoveryError && !cloudConfigured) {
+        ctx.ui.notify('Use /login and choose Ollama server or Ollama Cloud to connect.', 'info');
+      }
     }
   });
   pi.on('model_select', async (_, ctx) => {
@@ -83,10 +102,12 @@ export default async function ollama(pi: ExtensionAPI) {
   pi.on('agent_end', () => { hasSubmittedImages = false; });
   pi.on('message_end', event => {
     const message = event.message;
-    if (message.role !== 'assistant' || message.provider !== PROVIDER || message.stopReason !== 'error') return;
+    if (message.role !== 'assistant' || ![PROVIDER, CLOUD_PROVIDER].includes(message.provider) || message.stopReason !== 'error') return;
     const original = message.errorMessage ?? 'Unknown Ollama request error';
-    const entry = catalog.entry(message.model);
-    const errorMessage = explainError(original, catalog.host, entry && !isCloud(entry) ? message.model : undefined);
+    const source = message.provider === CLOUD_PROVIDER ? cloud : catalog;
+    const entry = source.entry(message.model);
+    const errorMessage = source.directCloud ? explainCloudError(original)
+      : explainError(original, source.host, entry && !isCloud(entry) ? message.model : undefined);
     if (errorMessage !== original) return {message: {...message, errorMessage}};
   });
 }

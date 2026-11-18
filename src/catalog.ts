@@ -2,6 +2,8 @@ import type { Api, Model } from '@earendil-works/pi-ai';
 import {explainError, MissingModelError, OllamaConnectionError} from './errors.ts';
 
 export const PROVIDER = 'ollama';
+export const CLOUD_PROVIDER = 'ollama-cloud';
+export const CLOUD_HOST = 'https://ollama.com';
 export const DEFAULT_HOST = 'http://127.0.0.1:11434';
 export const DEFAULT_OUTPUT_TOKENS = 4096;
 const LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
@@ -57,7 +59,7 @@ export function isCloud(entry: Entry): boolean {
   return !!(entry.tag.remote_host || entry.tag.remote_model || entry.show.remote_host || entry.show.remote_model);
 }
 
-export function modelFrom(entry: Entry, host: string, allocation?: Allocation): Model<'openai-completions'> | undefined {
+export function modelFrom(entry: Entry, host: string, allocation?: Allocation, provider = PROVIDER): Model<'openai-completions'> | undefined {
   const capabilities = entry.show.capabilities ?? [];
   if (!capabilities.includes('completion')) return undefined;
   const maximum = advertisedContext(entry.show);
@@ -71,7 +73,7 @@ export function modelFrom(entry: Entry, host: string, allocation?: Allocation): 
     id: entry.tag.name,
     // Pi renders the model ID separately, so keep the extra picker label compact.
     name: `${isCloud(entry) ? 'Cloud' : 'local'} · ${vision ? 'Vision' : 'Text only'}`,
-    provider: PROVIDER,
+    provider,
     api: 'openai-completions',
     baseUrl: `${host}/v1`,
     input: vision ? ['text', 'image'] : ['text'],
@@ -102,12 +104,14 @@ export class Catalog {
   private preparationErrors = new Map<string, Error>();
   discoveryError?: Error;
 
-  constructor(host: string, private readonly request: Fetch = globalThis.fetch) {
+  constructor(host: string, private readonly request: Fetch = globalThis.fetch, readonly directCloud = false) {
     this.host = serverURL(host);
   }
 
+  get provider(): string { return this.directCloud ? CLOUD_PROVIDER : PROVIDER; }
+
   fork(host = this.host): Catalog {
-    const next = new Catalog(host, this.request);
+    const next = new Catalog(host, this.request, this.directCloud);
     if (next.host === this.host) {
       next.entries = this.entries;
       next.allocations = this.allocations;
@@ -155,7 +159,7 @@ export class Catalog {
 
   models(): Model<'openai-completions'>[] {
     return this.entries.flatMap(entry => {
-      const model = modelFrom(entry, this.host, this.findAllocation(entry));
+      const model = modelFrom(entry, this.host, this.findAllocation(entry), this.provider);
       return model ? [model] : [];
     });
   }
@@ -215,7 +219,7 @@ export class Catalog {
       this.preparationErrors.clear();
     }
     const tags = await this.json<{models?: Tag[]}>('/api/tags', undefined, signal);
-    const allocationSnapshot = await this.readAllocations(signal);
+    const allocationSnapshot = this.directCloud ? undefined : await this.readAllocations(signal);
     const pending = [...(tags.models ?? [])];
     const entries: Entry[] = [];
     const unavailable: SkippedModel[] = [];
@@ -238,12 +242,12 @@ export class Catalog {
           }
           this.shows.set(key, show);
         }
-        entries.push({tag, show});
+        entries.push({tag: this.directCloud ? {...tag, remote_host: this.host} : tag, show});
       }
     }));
     if (signal?.aborted) throw signal.reason;
     this.entries = entries.sort((a, b) => a.tag.name.localeCompare(b.tag.name));
-    this.applyAllocations(allocationSnapshot);
+    if (allocationSnapshot) this.applyAllocations(allocationSnapshot);
     this.unavailable = unavailable;
     this.discoveryError = undefined;
   }
@@ -266,7 +270,7 @@ export class Catalog {
     if (!entry) {
       // Known Cloud aliases and installed entries with unavailable metadata
       // need model selection guidance, rather than a local download hint.
-      const local = !/(?:[:\-]cloud)$/i.test(id) && !this.unavailable.some(model => model.id === id);
+      const local = !this.directCloud && !/(?:[:\-]cloud)$/i.test(id) && !this.unavailable.some(model => model.id === id);
       throw new MissingModelError(id, this.host, local);
     }
     if (isCloud(entry)) return;
