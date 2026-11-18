@@ -35,6 +35,13 @@ With Ollama running, repeat `Reply READY.` with an installed local model.
 It should work without a Cloud key, and also when a Cloud key is saved.
 Cloud keys must not be forwarded to the Ollama server.
 
+For an existing Launch setup, keep `models.json`, update the plugin, and run
+`/reload`. Select a direct Cloud model and send a prompt. Expected: it uses
+`https://ollama.com/v1` even if the old server is unavailable. Switch back to a
+manual server model and verify its address, limits, and overrides. Pi defaults,
+other providers, and credentials should stay intact. The old config is backed
+up as `models.json.pre-ollama-cloud.bak`; the earlier plugin backup is retained.
+
 ## 2. Images
 
 Choose a model labeled Vision. Supply a fresh PNG or JPEG whose contents you

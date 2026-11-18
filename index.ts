@@ -8,6 +8,7 @@ import {promptCloudKey} from './src/key-input.ts';
 import {migrateCloudCredential} from './src/auth-migration.ts';
 
 export default async function ollama(pi: ExtensionAPI) {
+  const migratedLaunchModels = await migrateLaunchModels(getAgentDir());
   await migrateCloudCredential(getAgentDir());
   const storedServer = readStoredCredential(PROVIDER);
   const storedHost = storedServer?.type === 'api_key' ? storedServer.env?.OLLAMA_HOST : undefined;
@@ -20,7 +21,6 @@ export default async function ollama(pi: ExtensionAPI) {
   }
   await Promise.all([discover(catalog, cloudConfigured ? 1500 : 15000),
     cloudConfigured ? discover(cloud, 15000) : Promise.resolve()]);
-  const migratedLaunchModels = !catalog.discoveryError && await migrateLaunchModels(getAgentDir());
   // Pi may strip unsupported images before provider dispatch. Track only this
   // submission so old images do not block later text prompts or model switches.
   let hasSubmittedImages = false;

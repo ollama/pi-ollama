@@ -16,6 +16,9 @@ pi
 
 That's a one-time install. Afterward, just run `pi`.
 
+If you previously used `ollama launch pi`, the plugin migrates its old config
+automatically and keeps a backup. Your manual models and Pi defaults stay in place.
+
 In Pi:
 
 ```text
