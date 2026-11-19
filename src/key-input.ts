@@ -1,9 +1,9 @@
 import {Input} from '@earendil-works/pi-tui';
 import type {ExtensionContext} from '@earendil-works/pi-coding-agent';
 
-// Keep terminal styling and the TUI cursor marker while hiding input text.
+// Keep Pi's zero-width cursor markers; masking them creates phantom key characters.
 export function maskInputLine(line: string): string {
-  return line.split(/(\x1b\[(?:0|7|27)m|\x1b_pi:c\x07)/g)
+  return line.split(/(\x1b\[(?:0|7|27)m|\x1b_pi:(?:c|\/?fc)\x07)/g)
     .map((part, index) => index % 2 ? part : part.replace(/\S/gu, '*')).join('');
 }
 
