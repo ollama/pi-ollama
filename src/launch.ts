@@ -1,4 +1,5 @@
-import {readStoredCredential} from '@earendil-works/pi-coding-agent';
+import {getAgentDir, readStoredCredential, SettingsManager} from '@earendil-works/pi-coding-agent';
+import type {ExtensionAPI} from '@earendil-works/pi-coding-agent';
 import {CLOUD_PREFIX, PROVIDER} from './catalog.ts';
 
 export function requestedModel(args: readonly string[]): string | undefined {
@@ -24,4 +25,41 @@ export function hasCloudKey(): boolean {
 export function launchFailure(message: string): never {
   process.stderr.write(`Ollama: ${message}\n`);
   process.exit(1);
+}
+
+/** Save only Launch's explicit selection, using Pi's resolved model and settings writer. */
+export function launchDefaultSaver(pi: ExtensionAPI) {
+  const enabled = process.env.OLLAMA_LAUNCH_PI_SAVE_DEFAULT === '1';
+  delete process.env.OLLAMA_LAUNCH_PI_SAVE_DEFAULT;
+  if (!enabled) return;
+  let initial: {defaultProvider?: string; defaultModel?: string} | undefined;
+  let settings: SettingsManager | undefined;
+  let previousProvider: string | undefined;
+  let previousModel: string | undefined;
+  let selected: {provider: string; id: string} | undefined;
+  let captured = false;
+  return {
+    capture(model: {provider: string; id: string} | undefined) {
+      if (captured) return;
+      captured = true;
+      if (model?.provider !== PROVIDER) return;
+      selected = {provider: model.provider, id: model.id};
+      initial = pi.getSettings();
+      settings = SettingsManager.create(process.cwd(), getAgentDir(), {projectTrusted: false});
+      previousProvider = settings.getDefaultProvider();
+      previousModel = settings.getDefaultModel();
+    },
+    async save() {
+      if (!selected || !settings || !initial) return;
+      // An explicit default saved in Pi, or by another Pi process, takes precedence.
+      const current = pi.getSettings();
+      if (current.defaultProvider !== initial.defaultProvider || current.defaultModel !== initial.defaultModel) return;
+      await settings.reload();
+      if (settings.drainErrors().length) throw new Error('Could not save Pi’s default model. Check settings.json for errors or permission problems.');
+      if (settings.getDefaultProvider() !== previousProvider || settings.getDefaultModel() !== previousModel) return;
+      settings.setDefaultModelAndProvider(selected.provider, selected.id);
+      await settings.flush();
+      if (settings.drainErrors().length) throw new Error('Could not save Pi’s default model. Check settings.json for errors or permission problems.');
+    },
+  };
 }

@@ -16,8 +16,12 @@ pi
 
 That's a one-time install. Afterward, just run `pi`.
 
-Use `/model` to choose an Ollama model. Pi keeps its usual defaults, and
-`pi --continue` resumes the conversation with its saved model.
+Use `/model` to choose an Ollama model. Press Ctrl+S in the picker to save it as
+Pi's default. `pi --continue` resumes the conversation with its saved model.
+
+In the updated Launch flow, `ollama launch pi --model <model>` also saves the
+chosen model as Pi's default. Launch without `--model` keeps the existing
+default. A default you change inside Pi takes precedence.
 
 If you previously used `ollama launch pi`, the plugin migrates its old config
 automatically and keeps a backup. Your manual models and Pi defaults stay in place.

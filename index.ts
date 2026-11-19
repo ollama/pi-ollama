@@ -8,7 +8,7 @@ import {ollamaProvider} from './src/provider.ts';
 import {migrateLaunchModels} from './src/launch-migration.ts';
 import {promptCloudKey} from './src/key-input.ts';
 import {migrateCloudCredential} from './src/auth-migration.ts';
-import {hasCloudKey, launchFailure, wantsCloudMetadata} from './src/launch.ts';
+import {hasCloudKey, launchDefaultSaver, launchFailure, wantsCloudMetadata} from './src/launch.ts';
 
 export default async function ollama(pi: ExtensionAPI) {
   const migratedLaunchModels = await migrateLaunchModels(getAgentDir());
@@ -41,6 +41,16 @@ export default async function ollama(pi: ExtensionAPI) {
   });
   serverAuth.registerNativeProvider({...provider, auth: {}});
   pi.registerProvider(provider);
+  const defaultSaver = launchDefaultSaver(pi);
+  if (defaultSaver) pi.on('session_shutdown', async (_, ctx) => {
+    if (ctx.mode !== 'tui' && Number(process.exitCode ?? 0) !== 0) return;
+    try { await defaultSaver.save(); }
+    catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      process.stderr.write(`Ollama: ${message}\n`);
+      if (!ctx.hasUI) process.exitCode = 1;
+    }
+  });
 
   let preparing: Promise<void> | undefined;
   async function prepareSelected(ctx: ExtensionContext) {
@@ -101,6 +111,7 @@ export default async function ollama(pi: ExtensionAPI) {
       launchFailure('Ollama Cloud needs an API key. Run /login ollama in Pi, or set OLLAMA_API_KEY.');
     }
     const failure = await prepareSelected(ctx);
+    if (!failure && event.reason === 'startup') defaultSaver?.capture(ctx.model);
     if (failure && ctx.mode !== 'tui') launchFailure(failure.message);
     if (failure && ctx.mode === 'tui') ctx.ui.notify(failure.message, 'error');
     if (ctx.mode === 'tui' && (event.reason === 'startup' || event.reason === 'reload')) {
