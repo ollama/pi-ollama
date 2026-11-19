@@ -108,7 +108,7 @@ export default async function ollama(pi: ExtensionAPI) {
       const notice = source.discoveryNotice();
       if (notice) ctx.ui.notify(notice, 'info');
       if ((!ctx.model || ctx.model.provider === 'unknown') && catalog.discoveryError && !cloudConfigured) {
-        ctx.ui.notify('Use /login ollama to connect to Ollama Cloud. No Ollama server is needed.', 'info');
+        ctx.ui.notify('Use /login ollama to connect to Ollama Cloud.', 'info');
       }
     }
   });
