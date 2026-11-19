@@ -8,11 +8,13 @@ import {ollamaProvider} from './src/provider.ts';
 import {migrateLaunchModels} from './src/launch-migration.ts';
 import {promptCloudKey} from './src/key-input.ts';
 import {migrateCloudCredential} from './src/auth-migration.ts';
+import {migrateCloudSettings} from './src/settings-migration.ts';
 import {hasCloudKey, launchDefaultSetup, launchFailure, wantsCloudMetadata} from './src/launch.ts';
 
 export default async function ollama(pi: ExtensionAPI) {
   const migratedLaunchModels = await migrateLaunchModels(getAgentDir());
   await migrateCloudCredential(getAgentDir());
+  const migratedCloudSettings = await migrateCloudSettings(getAgentDir());
   const storedServer = readStoredCredential(PROVIDER);
   const storedHost = storedServer?.type === 'api_key' ? storedServer.env?.OLLAMA_HOST : undefined;
   const cloudConfigured = !!(process.env.OLLAMA_API_KEY || (storedServer?.type === 'api_key' && storedServer.key));
@@ -100,6 +102,12 @@ export default async function ollama(pi: ExtensionAPI) {
   pi.on('session_start', async (event, ctx) => {
     uiContext = ctx;
     hasSubmittedImages = false;
+    if (migratedCloudSettings && (event.reason === 'startup' || event.reason === 'reload')) {
+      // Pi loads settings before extensions, including the resolved model scope.
+      const notice = 'Updated saved Ollama Cloud preferences. Restart Pi to load the migrated default, model scope, and Thinking preferences.';
+      if (ctx.mode === 'tui') ctx.ui.notify(notice, 'info');
+      else process.stderr.write(`Ollama: ${notice}\n`);
+    }
     // Old sessions keep their history; replace only the retired provider selection.
     const previous = ctx.sessionManager?.getBranch().slice().reverse().find(entry => entry.type === 'model_change');
     const modelOverride = process.argv.some(arg => ['--model', '--provider', '-m'].includes(arg) || /^--(?:model|provider)=/.test(arg));
