@@ -105,7 +105,7 @@ export default async function ollama(pi: ExtensionAPI) {
     if (migratedCloudSettings && (event.reason === 'startup' || event.reason === 'reload')) {
       // Pi loads settings before extensions, including the resolved model scope.
       const notice = 'Updated saved Ollama Cloud preferences. Restart Pi to load the migrated default, model scope, and Thinking preferences.';
-      if (ctx.mode === 'tui') ctx.ui.notify(notice, 'info');
+      if (ctx.mode === 'tui') ctx.ui.notify(notice, 'warning');
       else process.stderr.write(`Ollama: ${notice}\n`);
     }
     // Old sessions keep their history; replace only the retired provider selection.
