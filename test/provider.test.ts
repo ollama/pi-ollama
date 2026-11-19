@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import {mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import type {ExtensionAPI} from '@earendil-works/pi-coding-agent';
+import type {Provider} from '@earendil-works/pi-ai';
 import {normalizeContext} from '@earendil-works/pi-ai';
+import ollama from '../index.ts';
 import {Catalog} from '../src/catalog.ts';
 import {explainError, UnsupportedImagesError} from '../src/errors.ts';
 import {ollamaProvider} from '../src/provider.ts';
@@ -24,6 +30,72 @@ test('both provider entry points reject a newly submitted image even after Pi fi
       assert.equal(explainError(error.message, catalog.host, model.id), error.message);
       assert.doesNotMatch(error.message, /ollama pull/);
       return true;
+    });
+  }
+});
+
+test('manual server keys use Pi resolution while stored Cloud keys stay off server requests', async t => {
+  for (const entry of [
+    {name: 'literal key after Launch migration', key: 'fixture-server-key', cloud: false},
+    {name: 'environment key', key: '$PI_TEST_SERVER_KEY', cloud: false},
+    {name: 'command key', key: '!printf fixture-server-key', cloud: false},
+    {name: 'manual key with a saved Cloud key', key: 'fixture-server-key', cloud: true},
+    {name: 'manual auth header with a saved Cloud key', key: 'fixture-server-key', cloud: true, authHeader: true},
+    {name: 'saved Cloud key without a manual server key', key: undefined, cloud: true},
+  ]) {
+    await t.test(entry.name, async () => {
+      const root = await mkdtemp(join(tmpdir(), 'pi-server-auth-'));
+      const originalFetch = globalThis.fetch;
+      const previous = {...process.env};
+      const id = 'manual:latest';
+      let provider!: Provider<'openai-completions'>;
+      const calls: {host: string; key: string | null}[] = [];
+      process.env.PI_CODING_AGENT_DIR = root;
+      process.env.OLLAMA_HOST = 'http://server.example.test';
+      process.env.PI_TEST_SERVER_KEY = 'fixture-server-key';
+      delete process.env.OLLAMA_API_KEY;
+      globalThis.fetch = async (input, init) => {
+        const request = new Request(input, init);
+        const url = new URL(request.url);
+        if (url.pathname === '/api/tags') return Response.json({models: [{name: id, digest: 'fixture'}]});
+        if (url.pathname === '/api/ps') return Response.json({models: [{name: id, digest: 'fixture', context_length: 65536}]});
+        if (url.pathname === '/api/show') return Response.json({capabilities: ['completion'], model_info: {'fixture.context_length': 65536}});
+        assert.equal(url.pathname, '/v1/chat/completions');
+        calls.push({host: url.origin, key: request.headers.get('Authorization')});
+        const chunk = {id: 'fixture', object: 'chat.completion.chunk', created: 0, model: id,
+          choices: [{index: 0, delta: {content: 'READY'}, finish_reason: null}]};
+        const end = {...chunk, choices: [{index: 0, delta: {}, finish_reason: 'stop'}]};
+        return new Response('data: ' + JSON.stringify(chunk) + '\n\ndata: ' + JSON.stringify(end) + '\n\ndata: [DONE]\n\n',
+          {headers: {'Content-Type': 'text/event-stream'}});
+      };
+      try {
+        await writeFile(join(root, 'models.json'), JSON.stringify({providers: {ollama: {
+          baseUrl: 'http://server.example.test/v1', api: 'openai-completions', apiKey: entry.key,
+          authHeader: entry.authHeader,
+          models: [{id: 'generated', _launch: true}, {id, contextWindow: 8192, maxTokens: 512}],
+        }}}));
+        if (entry.cloud) await writeFile(join(root, 'auth.json'), JSON.stringify({ollama: {type: 'api_key', key: 'fixture-cloud-key'}}), {mode: 0o600});
+        await ollama({registerProvider(value: Provider<'openai-completions'>) { provider = value; }, on() {}} as unknown as ExtensionAPI);
+        const auth = await readFile(join(root, 'auth.json'), 'utf8');
+        const config = await readFile(join(root, 'models.json'), 'utf8');
+        const context = normalizeContext({messages: [{role: 'user', content: 'Reply READY.', timestamp: 0}]});
+        const model = provider.getModels().find(model => model.id === id)!;
+        for (const method of ['stream', 'streamSimple'] as const) {
+          const response = await provider[method](model, context, {apiKey: 'fixture-cloud-key', maxTokens: 16,
+            headers: entry.authHeader ? {Authorization: 'Bearer fixture-cloud-key'} : undefined}).result();
+          assert.equal(response.stopReason, 'stop');
+          assert.deepEqual(calls.at(-1), {host: 'http://server.example.test', key: entry.key ? 'Bearer fixture-server-key' : 'Bearer ollama'});
+        }
+        assert.equal(await readFile(join(root, 'auth.json'), 'utf8'), auth);
+        assert.equal(await readFile(join(root, 'models.json'), 'utf8'), config);
+      } finally {
+        globalThis.fetch = originalFetch;
+        for (const name of ['PI_CODING_AGENT_DIR', 'OLLAMA_HOST', 'PI_TEST_SERVER_KEY', 'OLLAMA_API_KEY']) {
+          if (previous[name] === undefined) delete process.env[name];
+          else process.env[name] = previous[name];
+        }
+        await rm(root, {recursive: true, force: true});
+      }
     });
   }
 });

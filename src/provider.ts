@@ -1,10 +1,11 @@
 import {createProvider, openAICompletionsApi} from '@earendil-works/pi-ai/compat';
-import type {Api, Model, Provider, ProviderEnv, RefreshModelsContext, StreamOptions} from '@earendil-works/pi-ai';
+import {lazyStream} from '@earendil-works/pi-ai';
+import type {Api, Model, ModelAuth, Provider, ProviderEnv, RefreshModelsContext, StreamOptions} from '@earendil-works/pi-ai';
 import {Catalog, CLOUD_HOST, CLOUD_PREFIX, PROVIDER, serverURL} from './catalog.ts';
 import {explainError, explainCloudError, OllamaConnectionError, UnsupportedImagesError} from './errors.ts';
 import {cloudAuth, type KeyPrompt} from './auth.ts';
 
-export function ollamaProvider(server: Catalog, cloud: Catalog, hasSubmittedImages: () => boolean, promptKey?: KeyPrompt, loginEnv?: ProviderEnv): Provider<'openai-completions'> {
+export function ollamaProvider(server: Catalog, cloud: Catalog, hasSubmittedImages: () => boolean, promptKey?: KeyPrompt, loginEnv?: ProviderEnv, resolveServerAuth?: (model: Model<Api>, options?: StreamOptions) => Promise<ModelAuth | undefined>): Provider<'openai-completions'> {
   const api = openAICompletionsApi();
   const auth = cloudAuth(undefined, promptKey).apiKey!;
   function guard(model: Model<Api>, key?: string) {
@@ -17,9 +18,18 @@ export function ollamaProvider(server: Catalog, cloud: Catalog, hasSubmittedImag
     source.guard(model);
     if (hasSubmittedImages() && !model.input.includes('image')) throw new UnsupportedImagesError(model.id);
   }
-  function requestOptions(model: Model<Api>, options?: StreamOptions) {
+  async function requestOptions(model: Model<Api>, options?: StreamOptions) {
     const direct = model.id.startsWith(CLOUD_PREFIX);
-    return {...options, apiKey: direct ? options?.apiKey : 'ollama',
+    const serverAuth = direct ? undefined : await resolveServerAuth?.(model, options);
+    let headers = options?.headers;
+    if (!direct) {
+      headers = {...headers};
+      for (const name of Object.keys(headers)) {
+        if (name.toLowerCase() === 'authorization') delete headers[name];
+      }
+      Object.assign(headers, serverAuth?.headers);
+    }
+    return {...options, headers, apiKey: direct ? options?.apiKey : serverAuth?.apiKey ?? 'ollama',
       onPayload: direct ? async (payload: unknown, selected: Model<Api>) => {
         const native = {...payload as object, model: model.id.slice(CLOUD_PREFIX.length)};
         return await options?.onPayload?.(native, selected) ?? native;
@@ -46,11 +56,11 @@ export function ollamaProvider(server: Catalog, cloud: Catalog, hasSubmittedImag
     api: {
       stream(model, context, options) {
         guard(model, options?.apiKey);
-        return api.stream(model, context, requestOptions(model, options));
+        return lazyStream(model, async () => api.stream(model, context, await requestOptions(model, options)), undefined, options?.signal);
       },
       streamSimple(model, context, options) {
         guard(model, options?.apiKey);
-        return api.streamSimple(model, context, requestOptions(model, options));
+        return lazyStream(model, async () => api.streamSimple(model, context, await requestOptions(model, options)), undefined, options?.signal);
       },
     },
   });

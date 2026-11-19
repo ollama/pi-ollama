@@ -1,5 +1,7 @@
 import type {ExtensionAPI, ExtensionContext} from '@earendil-works/pi-coding-agent';
-import {getAgentDir, readStoredCredential} from '@earendil-works/pi-coding-agent';
+import {getAgentDir, ModelRuntime, readStoredCredential} from '@earendil-works/pi-coding-agent';
+import {InMemoryCredentialStore, InMemoryModelsStore} from '@earendil-works/pi-ai';
+import {join} from 'node:path';
 import {Catalog, CLOUD_HOST, CLOUD_PREFIX, CLOUD_PROVIDER, DEFAULT_HOST, PROVIDER, cloudModelId, isCloud, serverURL} from './src/catalog.ts';
 import {explainError, explainCloudError, MissingModelError, OllamaConnectionError} from './src/errors.ts';
 import {ollamaProvider} from './src/provider.ts';
@@ -26,10 +28,18 @@ export default async function ollama(pi: ExtensionAPI) {
   // submission so old images do not block later text prompts or model switches.
   let hasSubmittedImages = false;
   let uiContext: ExtensionContext | undefined;
+  // Let Pi resolve manual server keys without access to stored Cloud credentials.
+  const serverAuth = await ModelRuntime.create({modelsPath: join(getAgentDir(), 'models.json'),
+    credentials: new InMemoryCredentialStore(), modelsStore: new InMemoryModelsStore(), refreshOnCreate: false});
   const provider = ollamaProvider(catalog, cloud, () => hasSubmittedImages, async interaction => {
     if (uiContext?.mode === 'tui' && uiContext.hasUI) return promptCloudKey(uiContext, interaction.signal);
     return interaction.prompt({type: 'secret', message: 'Ollama API key'});
-  }, storedServer?.type === 'api_key' ? storedServer.env : undefined);
+  }, storedServer?.type === 'api_key' ? storedServer.env : undefined, async (model, options) => {
+    const signal = options?.signal;
+    await serverAuth.refresh({providers: [PROVIDER], allowNetwork: false, signal});
+    return (await serverAuth.getAuth(model, {signal, env: options?.env}))?.auth;
+  });
+  serverAuth.registerNativeProvider({...provider, auth: {}});
   pi.registerProvider(provider);
 
   let preparing: Promise<void> | undefined;
