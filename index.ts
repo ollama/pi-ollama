@@ -8,7 +8,7 @@ import {ollamaProvider} from './src/provider.ts';
 import {migrateLaunchModels} from './src/launch-migration.ts';
 import {promptCloudKey} from './src/key-input.ts';
 import {migrateCloudCredential} from './src/auth-migration.ts';
-import {hasCloudKey, launchDefaultSaver, launchFailure, wantsCloudMetadata} from './src/launch.ts';
+import {hasCloudKey, launchDefaultSetup, launchFailure, wantsCloudMetadata} from './src/launch.ts';
 
 export default async function ollama(pi: ExtensionAPI) {
   const migratedLaunchModels = await migrateLaunchModels(getAgentDir());
@@ -41,16 +41,14 @@ export default async function ollama(pi: ExtensionAPI) {
   });
   serverAuth.registerNativeProvider({...provider, auth: {}});
   pi.registerProvider(provider);
-  const defaultSaver = launchDefaultSaver(pi);
-  if (defaultSaver) pi.on('session_shutdown', async (_, ctx) => {
-    if (ctx.mode !== 'tui' && Number(process.exitCode ?? 0) !== 0) return;
-    try { await defaultSaver.save(ctx.scopedModels); }
-    catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      process.stderr.write(`Ollama: ${message}\n`);
-      if (!ctx.hasUI) process.exitCode = 1;
-    }
+  const defaultSetup = launchDefaultSetup(pi);
+  if (defaultSetup) pi.on('input', async (_, ctx) => {
+    await saveDefaultFromSession(ctx);
+    if (!defaultSetup.waiting) return;
+    ctx.ui.notify('Use /model to choose your default model first.', 'info');
+    return {action: 'handled'};
   });
+  if (defaultSetup) pi.on('session_shutdown', (_, ctx) => saveDefaultFromSession(ctx));
 
   let preparing: Promise<void> | undefined;
   async function prepareSelected(ctx: ExtensionContext) {
@@ -86,6 +84,19 @@ export default async function ollama(pi: ExtensionAPI) {
       if (ctx.hasUI) ctx.ui.setStatus('ollama', undefined);
     }
   }
+  async function saveDefaultFromSession(ctx: ExtensionContext) {
+    // Pi records a picker choice in the transcript even when choosing the
+    // current model, which does not emit model_select.
+    if (!defaultSetup?.chosenInSession(ctx)) return;
+    while (preparing) await preparing;
+    const failure = await prepareSelected(ctx);
+    if (failure) return;
+    try {
+      if (await defaultSetup.select(ctx.model, ctx.scopedModels) && ctx.mode === 'tui') ctx.ui.notify('Default model saved.', 'info');
+    } catch (error) {
+      if (ctx.mode === 'tui') ctx.ui.notify(error instanceof Error ? error.message : String(error), 'error');
+    }
+  }
   pi.on('session_start', async (event, ctx) => {
     uiContext = ctx;
     hasSubmittedImages = false;
@@ -110,8 +121,9 @@ export default async function ollama(pi: ExtensionAPI) {
     if (ctx.mode !== 'tui' && ctx.model?.provider === PROVIDER && ctx.model.id.startsWith(CLOUD_PREFIX) && !hasCloudKey()) {
       launchFailure('Ollama Cloud needs an API key. Run /login ollama in Pi, or set OLLAMA_API_KEY.');
     }
-    const failure = await prepareSelected(ctx);
-    if (!failure && event.reason === 'startup') defaultSaver?.capture(ctx.model);
+    const finishDefaultSetup = event.reason === 'startup' ? defaultSetup?.start(ctx) : undefined;
+    const failure = finishDefaultSetup ? undefined : await prepareSelected(ctx);
+    finishDefaultSetup?.();
     if (failure && ctx.mode !== 'tui') launchFailure(failure.message);
     if (failure && ctx.mode === 'tui') ctx.ui.notify(failure.message, 'error');
     if (ctx.mode === 'tui' && (event.reason === 'startup' || event.reason === 'reload')) {
@@ -123,9 +135,17 @@ export default async function ollama(pi: ExtensionAPI) {
       }
     }
   });
-  pi.on('model_select', async (_, ctx) => {
+  pi.on('model_select', async (event, ctx) => {
+    const internalRefresh = !!preparing;
     const failure = await prepareSelected(ctx);
     if (failure && ctx.mode === 'tui') ctx.ui.notify(failure.message, 'error');
+    if (!failure && !internalRefresh && (event.source === 'set' || event.source === 'cycle')) {
+      try {
+        if (await defaultSetup?.select(ctx.model, ctx.scopedModels)) ctx.ui.notify('Default model saved.', 'info');
+      } catch (error) {
+        ctx.ui.notify(error instanceof Error ? error.message : String(error), 'error');
+      }
+    }
   });
   pi.on('before_agent_start', async (event, ctx) => {
     hasSubmittedImages = event.messageType === 'user' && !!event.images?.length;
