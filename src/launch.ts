@@ -1,5 +1,5 @@
 import {getAgentDir, readStoredCredential, SettingsManager} from '@earendil-works/pi-coding-agent';
-import type {ExtensionAPI} from '@earendil-works/pi-coding-agent';
+import type {ExtensionAPI, ScopedModel} from '@earendil-works/pi-coding-agent';
 import {CLOUD_PREFIX, PROVIDER} from './catalog.ts';
 
 export function requestedModel(args: readonly string[]): string | undefined {
@@ -49,15 +49,21 @@ export function launchDefaultSaver(pi: ExtensionAPI) {
       previousProvider = settings.getDefaultProvider();
       previousModel = settings.getDefaultModel();
     },
-    async save() {
-      if (!selected || !settings || !initial) return;
+    async save(scopedModels: readonly ScopedModel[] = []) {
+      const choice = selected;
+      if (!choice || !settings || !initial) return;
       // An explicit default saved in Pi, or by another Pi process, takes precedence.
       const current = pi.getSettings();
       if (current.defaultProvider !== initial.defaultProvider || current.defaultModel !== initial.defaultModel) return;
       await settings.reload();
       if (settings.drainErrors().length) throw new Error('Could not save Pi’s default model. Check settings.json for errors or permission problems.');
       if (settings.getDefaultProvider() !== previousProvider || settings.getDefaultModel() !== previousModel) return;
-      settings.setDefaultModelAndProvider(selected.provider, selected.id);
+      const scope = settings.getEnabledModels();
+      const reference = `${choice.provider}/${choice.id}`;
+      settings.setDefaultModelAndProvider(choice.provider, choice.id);
+      if (scope?.length && scopedModels.length && !scopedModels.some(item => item.model.provider === choice.provider && item.model.id === choice.id)) {
+        settings.setEnabledModels([...scope, reference]);
+      }
       await settings.flush();
       if (settings.drainErrors().length) throw new Error('Could not save Pi’s default model. Check settings.json for errors or permission problems.');
     },

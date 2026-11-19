@@ -44,7 +44,7 @@ export default async function ollama(pi: ExtensionAPI) {
   const defaultSaver = launchDefaultSaver(pi);
   if (defaultSaver) pi.on('session_shutdown', async (_, ctx) => {
     if (ctx.mode !== 'tui' && Number(process.exitCode ?? 0) !== 0) return;
-    try { await defaultSaver.save(); }
+    try { await defaultSaver.save(ctx.scopedModels); }
     catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       process.stderr.write(`Ollama: ${message}\n`);
