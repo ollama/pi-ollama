@@ -49,7 +49,7 @@ export function cloudAuth(request: Fetch = globalThis.fetch, promptKey?: KeyProm
       const key = checkedKey(await (promptKey ? promptKey(interaction)
         : interaction.prompt({type: 'secret', message: 'Ollama API key'})));
       await account(CLOUD_HOST, interaction.signal, key, request);
-      interaction.notify({type: 'info', message: 'Ollama Cloud is connected. Choose a model with /model.'});
+      interaction.notify({type: 'info', message: 'Connected to Ollama Cloud. Use /model to choose a model.'});
       return {type: 'api_key', key};
     },
     async resolve({credential, ctx}) {
