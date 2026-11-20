@@ -29,6 +29,15 @@ export interface Entry {tag: Tag; show: Show}
 export type Fetch = typeof globalThis.fetch;
 interface SkippedModel {id: string; reason: string}
 interface AllocationSnapshot {models: Allocation[]; revision: number}
+interface ModelRetirement {version: string; replacement?: string}
+
+function modelRetirement(message: unknown): ModelRetirement | undefined {
+  if (typeof message !== 'string') return;
+  const version = /^([a-z0-9_][a-z0-9_./-]*(?::[a-z0-9_.-]+)?) was retired\b/i.exec(message)?.[1];
+  if (!version) return;
+  const replacement = /\bTry ([a-z0-9_][a-z0-9_./-]*:[a-z0-9_.-]+)\.(?:\s|$)/i.exec(message)?.[1];
+  return {version, replacement};
+}
 
 export function serverURL(value = DEFAULT_HOST): string {
   const url = new URL(value.includes('://') ? value : `http://${value}`);
@@ -90,7 +99,7 @@ export function modelFrom(entry: Entry, host: string, allocation?: Allocation, p
 }
 
 export class OllamaHTTPError extends Error {
-  constructor(readonly status: number, readonly path: string, message: string) {
+  constructor(readonly status: number, readonly path: string, message: string, readonly retirement?: ModelRetirement) {
     super(message);
   }
 }
@@ -157,8 +166,13 @@ export class Catalog {
       throw new OllamaConnectionError(this.host, {cause: error});
     }
     if (!response.ok) {
-      // Never echo a full response body: it can contain unrelated server details.
-      throw new OllamaHTTPError(response.status, path, `Ollama returned HTTP ${response.status} for ${path}.`);
+      let retirement: ModelRetirement | undefined;
+      if (path === '/api/show' && response.status === 410) {
+        // Keep only model names from the retirement response.
+        const body: {error?: unknown} | null = await response.json().catch(() => null);
+        retirement = modelRetirement(body?.error);
+      }
+      throw new OllamaHTTPError(response.status, path, `Ollama returned HTTP ${response.status} for ${path}.`, retirement);
     }
     return await response.json() as T;
   }
@@ -273,7 +287,14 @@ export class Catalog {
             if (signal?.aborted) throw error;
             // Tags can outlive a removed local model or a retired Cloud alias.
             if (error instanceof OllamaHTTPError && [404, 410].includes(error.status)) {
-              unavailable.push({id: tag.name, reason: `model details unavailable (${error.status})`});
+              const cloud = this.directCloud || tag.remote_host || tag.remote_model || /[:-]cloud$/i.test(tag.name);
+              const retired = cloud ? error.retirement : undefined;
+              let reason = `model details unavailable (${error.status})`;
+              if (retired) {
+                reason = `Cloud version ${retired.version} was retired.`;
+                if (retired.replacement) reason += ` Try ${retired.replacement}.`;
+              }
+              unavailable.push({id: tag.name, reason});
               continue;
             }
             throw error;

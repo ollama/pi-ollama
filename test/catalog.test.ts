@@ -66,16 +66,23 @@ test('copied aliases use one matching digest allocation while mismatches and amb
   catalog.guard(catalog.models()[0]);
 });
 
-test('stale 404 and retired 410 aliases do not hide available models', async () => {
+test('catalog notices identify retired Cloud versions and show the suggested replacement', async () => {
   let unavailable = true;
   const fetcher: typeof fetch = async (input, init) => {
     const path = new URL(String(input)).pathname;
-    if (path === '/api/tags') return Response.json({models: [local.tag, {name: 'removed'}, {name: 'retired:cloud'}]});
+    if (path === '/api/tags') return Response.json({models: [
+      local.tag, {name: 'removed'}, {name: 'retired:cloud', remote_model: 'retired:preview'},
+      {name: 'other-retired:cloud'}, {name: 'unknown:cloud'},
+    ]});
     if (path === '/api/ps') return Response.json({models: []});
     if (path === '/api/show') {
       const {model} = JSON.parse(String(init?.body));
       if (unavailable && model === 'removed') return Response.json({error: 'not found'}, {status: 404});
-      if (unavailable && model === 'retired:cloud') return Response.json({error: 'retired'}, {status: 410});
+      if (unavailable && model === 'retired:cloud') return Response.json({
+        error: 'retired:0731 was retired on September 25, 2026. Try fixture-replacement.v2:cloud. (ref: fixture-id)',
+      }, {status: 410});
+      if (unavailable && model === 'other-retired:cloud') return Response.json({error: 'other-retired:0731 was retired.'}, {status: 410});
+      if (unavailable && model === 'unknown:cloud') return new Response('Gone', {status: 410});
       return Response.json(local.show);
     }
     throw new Error('Unexpected endpoint');
@@ -84,15 +91,18 @@ test('stale 404 and retired 410 aliases do not hide available models', async () 
   await catalog.refresh();
   assert.deepEqual(catalog.models().map(model => model.id), [local.tag.name]);
   const notice = catalog.discoveryNotice()!;
-  assert.match(notice, /1 model available\. Couldn’t list 2 entries/);
+  assert.match(notice, /1 model available\. Couldn’t list 4 entries/);
   assert.match(notice, /removed — model details unavailable \(404\)/);
-  assert.match(notice, /retired:cloud — model details unavailable \(410\)/);
+  assert.match(notice, /• retired:cloud — Cloud version retired:0731 was retired\. Try fixture-replacement\.v2:cloud\./);
+  assert.match(notice, /• other-retired:cloud — Cloud version other-retired:0731 was retired\.\n/);
+  assert.match(notice, /• unknown:cloud — model details unavailable \(410\)/);
+  assert.doesNotMatch(notice, /fixture-id|retired:preview/);
   const published = new Catalog('http://localhost:11434', fetcher);
   published.adopt(catalog.fork());
   assert.equal(published.discoveryNotice(), notice);
   unavailable = false;
   await catalog.refresh();
-  assert.equal(catalog.models().length, 3);
+  assert.equal(catalog.models().length, 5);
   assert.equal(catalog.discoveryNotice(), undefined);
 });
 
