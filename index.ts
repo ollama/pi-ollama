@@ -1,4 +1,4 @@
-import type {ExtensionAPI, ExtensionContext} from '@earendil-works/pi-coding-agent';
+import type {ExtensionAPI, ExtensionContext, SessionStartEvent} from '@earendil-works/pi-coding-agent';
 import {buildSessionContext, getAgentDir, ModelRuntime, parseArgs, readStoredCredential} from '@earendil-works/pi-coding-agent';
 import {InMemoryCredentialStore, InMemoryModelsStore} from '@earendil-works/pi-ai';
 import {join} from 'node:path';
@@ -10,6 +10,7 @@ import {promptCloudKey} from './src/key-input.ts';
 import {migrateCloudCredential} from './src/auth-migration.ts';
 import {migrateCloudSettings} from './src/settings-migration.ts';
 import {hasCloudKey, launchDefaultSetup, launchFailure, wantsCloudMetadata} from './src/launch.ts';
+import {rememberLastModel} from './src/remember-model.ts';
 
 export default async function ollama(pi: ExtensionAPI) {
   const migratedLaunchModels = await migrateLaunchModels(getAgentDir());
@@ -47,13 +48,18 @@ export default async function ollama(pi: ExtensionAPI) {
   serverAuth.registerNativeProvider({...provider, auth: {}});
   pi.registerProvider(provider);
   const defaultSetup = launchDefaultSetup(pi);
+  const rememberedModel = rememberLastModel();
   if (defaultSetup) pi.on('input', async (_, ctx) => {
     await saveDefaultFromSession(ctx);
     if (!defaultSetup.waiting) return;
     ctx.ui.notify('Use /model to choose your default model first.', 'info');
     return {action: 'handled'};
   });
-  if (defaultSetup) pi.on('session_shutdown', (_, ctx) => saveDefaultFromSession(ctx));
+  pi.on('session_shutdown', async (event, ctx) => {
+    if (defaultSetup) await saveDefaultFromSession(ctx);
+    await rememberedModel.shutdown(event, ctx);
+  });
+  pi.on('agent_start', (_, ctx) => rememberedModel.use(ctx));
 
   let preparing: Promise<void> | undefined;
   async function prepareSelected(ctx: ExtensionContext) {
@@ -76,7 +82,10 @@ export default async function ollama(pi: ExtensionAPI) {
       // overrides retain precedence. No default, auth, or models file is written.
       await ctx.modelRegistry.refresh({providers: [source.provider], allowNetwork: false});
       const refreshed = ctx.modelRegistry.find(source.provider, selected.id);
-      if (refreshed && refreshed.contextWindow !== selected.contextWindow && ctx.model?.provider === selected.provider && ctx.model.id === selected.id) await pi.setModel(refreshed);
+      if (refreshed && refreshed.contextWindow !== selected.contextWindow && ctx.model?.provider === selected.provider && ctx.model.id === selected.id) {
+        await pi.setModel(refreshed);
+        rememberedModel.internal(ctx);
+      }
       source.guard(refreshed ?? selected);
     } catch (error) {
       // The request guard retains this expected failure. Let it produce Pi's
@@ -102,7 +111,7 @@ export default async function ollama(pi: ExtensionAPI) {
       if (ctx.mode === 'tui') ctx.ui.notify(error instanceof Error ? error.message : String(error), 'error');
     }
   }
-  pi.on('session_start', async (event, ctx) => {
+  async function startSession(event: SessionStartEvent, ctx: ExtensionContext) {
     uiContext = ctx;
     hasSubmittedImages = false;
     if (migratedCloudSettings && (event.reason === 'startup' || event.reason === 'reload')) {
@@ -153,6 +162,10 @@ export default async function ollama(pi: ExtensionAPI) {
         ctx.ui.notify('Use /login ollama to connect to Ollama Cloud.', 'info');
       }
     }
+  }
+  pi.on('session_start', async (event, ctx) => {
+    try { await startSession(event, ctx); }
+    finally { rememberedModel.start(ctx); }
   });
   pi.on('model_select', async (event, ctx) => {
     const internalRefresh = !!preparing;
@@ -165,6 +178,7 @@ export default async function ollama(pi: ExtensionAPI) {
         ctx.ui.notify(error instanceof Error ? error.message : String(error), 'error');
       }
     }
+    if (!failure) await rememberedModel.select(ctx, internalRefresh);
   });
   pi.on('before_agent_start', async (event, ctx) => {
     hasSubmittedImages = event.messageType === 'user' && !!event.images?.length;
