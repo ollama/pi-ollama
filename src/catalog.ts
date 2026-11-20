@@ -104,6 +104,7 @@ export class Catalog {
   private shows = new Map<string, Show>();
   private unavailable: SkippedModel[] = [];
   private preparationErrors = new Map<string, Error>();
+  private cloudCatalog?: Catalog;
   discoveryError?: Error;
 
   constructor(host: string, private readonly request: Fetch = globalThis.fetch, readonly directCloud = false) {
@@ -127,7 +128,10 @@ export class Catalog {
 
   adopt(next: Catalog): void {
     const sameHost = this.host === next.host;
-    if (!sameHost) this.preparationErrors.clear();
+    if (!sameHost) {
+      this.preparationErrors.clear();
+      this.cloudCatalog = undefined;
+    }
     this.host = next.host;
     this.entries = next.entries;
     if (!sameHost || next.allocationRevision >= this.allocationRevision) {
@@ -159,8 +163,34 @@ export class Catalog {
     return await response.json() as T;
   }
 
+  async signedIn(signal?: AbortSignal, timeout = 5000): Promise<boolean> {
+    try {
+      const account = await this.json<{name?: unknown; Name?: unknown}>('/api/me', {}, signal, timeout);
+      const name = account.name ?? account.Name;
+      return typeof name === 'string' && name.length > 0;
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      return false;
+    }
+  }
+
+  useCloudCatalog(cloud?: Catalog): void {
+    this.cloudCatalog = cloud;
+  }
+
+  private modelEntries(): Entry[] {
+    if (!this.cloudCatalog) return this.entries;
+    const installed = new Set(this.entries.map(entry => entry.tag.name));
+    // Explicit :cloud requests are forwarded by Ollama without a local manifest.
+    const remote = this.cloudCatalog.entries.map(entry => ({
+      tag: {...entry.tag, name: `${entry.tag.name}:cloud`, remote_host: CLOUD_HOST, remote_model: entry.tag.name},
+      show: entry.show,
+    })).filter(entry => !installed.has(entry.tag.name));
+    return [...this.entries, ...remote].sort((a, b) => a.tag.name.localeCompare(b.tag.name));
+  }
+
   models(): Model<'openai-completions'>[] {
-    return this.entries.flatMap(entry => {
+    return this.modelEntries().flatMap(entry => {
       const model = modelFrom(entry, this.host, this.findAllocation(entry), this.provider);
       if (!model) return [];
       return [{...model, id: this.directCloud ? cloudModelId(model.id) : model.id,
@@ -171,7 +201,7 @@ export class Catalog {
   discoveryNotice(): string | undefined {
     const models = this.models();
     const listed = new Set(models.map(model => this.directCloud ? model.id.slice(CLOUD_PREFIX.length) : model.id));
-    const skipped = [...this.unavailable, ...this.entries
+    const skipped = [...this.unavailable, ...this.modelEntries()
       .filter(entry => !listed.has(entry.tag.name))
       .map(entry => ({id: entry.tag.name, reason: advertisedContext(entry.show)
         ? 'no chat capability reported' : 'missing model metadata'}))]
@@ -183,7 +213,7 @@ export class Catalog {
 
   entry(id: string): Entry | undefined {
     const native = this.directCloud && id.startsWith(CLOUD_PREFIX) ? id.slice(CLOUD_PREFIX.length) : id;
-    return this.entries.find(item => item.tag.name === native);
+    return this.modelEntries().find(item => item.tag.name === native);
   }
 
   private findAllocation(entry: Entry): Allocation | undefined {
@@ -222,6 +252,7 @@ export class Catalog {
     const target = serverURL(host);
     if (target !== this.host) {
       this.host = target; this.entries = []; this.allocations = []; this.shows.clear(); this.unavailable = [];
+      this.cloudCatalog = undefined;
       this.allocationRevision = 0; this.allocationClock = {value: 0};
       this.preparationErrors.clear();
     }

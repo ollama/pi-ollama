@@ -17,15 +17,18 @@ export default async function ollama(pi: ExtensionAPI) {
   const migratedCloudSettings = await migrateCloudSettings(getAgentDir());
   const storedServer = readStoredCredential(PROVIDER);
   const storedHost = storedServer?.type === 'api_key' ? storedServer.env?.OLLAMA_HOST : undefined;
-  const cloudConfigured = !!(process.env.OLLAMA_API_KEY || (storedServer?.type === 'api_key' && storedServer.key));
+  const cloudConfigured = hasCloudKey();
   const catalog = new Catalog(serverURL(process.env.OLLAMA_HOST || (typeof storedHost === 'string' ? storedHost : DEFAULT_HOST)));
   const cloud = new Catalog(CLOUD_HOST, globalThis.fetch, true);
   async function discover(source: Catalog, timeout: number) {
     try { await source.refresh(undefined, AbortSignal.timeout(timeout)); }
     catch (error) { source.discoveryError = error instanceof Error ? error : new Error(String(error)); }
   }
-  await Promise.all([discover(catalog, cloudConfigured ? 1500 : 15000),
-    cloudConfigured || wantsCloudMetadata(process.argv) ? discover(cloud, 15000) : Promise.resolve()]);
+  await Promise.all([discover(catalog, cloudConfigured ? 1500 : 15000), (async () => {
+    const serverSignedIn = await catalog.signedIn(undefined, cloudConfigured ? 1500 : 5000);
+    if (cloudConfigured || serverSignedIn || wantsCloudMetadata(process.argv)) await discover(cloud, 15000);
+    catalog.useCloudCatalog(serverSignedIn ? cloud : undefined);
+  })()]);
   // Pi may strip unsupported images before provider dispatch. Track only this
   // submission so old images do not block later text prompts or model switches.
   let hasSubmittedImages = false;

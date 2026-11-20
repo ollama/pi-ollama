@@ -50,6 +50,8 @@ If Ollama is running, its installed models also appear in `/model`. Local models
 don't need an API key. Installed model names stay the same, such as
 `ollama/gemma4:12b`. Cloud models through that server reuse its existing Ollama
 sign-in; run `ollama signin` on the server if needed.
+Once signed in, all available Cloud chat models appear too, without pulling them first.
+Local and Cloud models share the Ollama provider in `/model`.
 
 The model picker labels models as local or Cloud, and Vision or Text only.
 No manual `models.json` needed.
