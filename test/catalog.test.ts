@@ -66,7 +66,7 @@ test('copied aliases use one matching digest allocation while mismatches and amb
   catalog.guard(catalog.models()[0]);
 });
 
-test('catalog notices identify retired Cloud versions and show the suggested replacement', async () => {
+test('catalog notices identify retired Cloud versions', async () => {
   let unavailable = true;
   const fetcher: typeof fetch = async (input, init) => {
     const path = new URL(String(input)).pathname;
@@ -93,10 +93,10 @@ test('catalog notices identify retired Cloud versions and show the suggested rep
   const notice = catalog.discoveryNotice()!;
   assert.match(notice, /1 model available\. Couldn’t list 4 entries/);
   assert.match(notice, /removed — model details unavailable \(404\)/);
-  assert.match(notice, /• retired:cloud — Cloud version retired:0731 was retired\. Try fixture-replacement\.v2:cloud\./);
+  assert.ok(notice.split('\n').includes('• retired:cloud — Cloud version retired:0731 was retired.'));
   assert.match(notice, /• other-retired:cloud — Cloud version other-retired:0731 was retired\.\n/);
   assert.match(notice, /• unknown:cloud — model details unavailable \(410\)/);
-  assert.doesNotMatch(notice, /fixture-id|retired:preview/);
+  assert.doesNotMatch(notice, /fixture-replacement|fixture-id|retired:preview/);
   const published = new Catalog('http://localhost:11434', fetcher);
   published.adopt(catalog.fork());
   assert.equal(published.discoveryNotice(), notice);
