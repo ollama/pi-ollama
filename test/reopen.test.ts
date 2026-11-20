@@ -24,7 +24,7 @@ test('a reopened Ollama session recovers while Pi startup availability is still 
   };
   for (const scenario of [
     {name: 'local and explicit thinking', id: 'fixture:latest', thinking: 'medium', args: ['--thinking', 'medium']},
-    {name: 'server Cloud and another provider fallback', id: 'fixture:cloud', thinking: 'high', args: []},
+    {name: 'server Cloud and another provider fallback', id: 'fixture:cloud', thinking: 'high', args: [], interactive: true},
     {name: 'direct Cloud', id: 'cloud/fixture', thinking: 'high', args: []},
     {name: 'legacy Cloud conversation', id: 'cloud/fixture', thinking: 'high', args: [], legacy: true},
     {name: 'explicit model stays selected', id: 'fixture:latest', thinking: 'off', args: ['--model', 'other/keep'], skip: true},
@@ -68,7 +68,8 @@ test('a reopened Ollama session recovers while Pi startup availability is still 
     };
     const ctx = {
       get model() { return selected; },
-      hasUI: false, mode: 'print', sessionManager: {getBranch: () => branch},
+      cwd: root, hasUI: false, mode: scenario.interactive ? 'tui' : 'print',
+      scopedModels: [], ui: {notify() {}}, sessionManager: {getBranch: () => branch},
       get modelRegistry() { return new ModelRegistry(runtime!); },
     } as unknown as ExtensionContext;
     const pi = {
@@ -76,8 +77,12 @@ test('a reopened Ollama session recovers while Pi startup availability is still 
       on(name: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<unknown>) { handlers.set(name, handler); },
       async setModel(model: Model<Api>) {
         if (!runtime!.hasConfiguredAuth(model.provider)) return false;
+        const previousModel = selected;
         selected = model;
         thinking = 'off';
+        if (model.provider !== previousModel.provider || model.id !== previousModel.id) {
+          await handlers.get('model_select')!({model, previousModel, source: 'set'}, ctx);
+        }
         return true;
       },
       getThinkingLevel: () => thinking,
@@ -121,6 +126,12 @@ test('a reopened Ollama session recovers while Pi startup availability is still 
         assert.equal(runtime.hasConfiguredAuth('ollama'), true);
       }
       assert.equal(await readFile(join(root, 'settings.json'), 'utf8'), settings);
+      if (scenario.interactive) {
+        const choice = runtime.getModel('ollama', 'fixture:latest')!;
+        assert.equal(await pi.setModel(choice), true);
+        assert.deepEqual(JSON.parse(await readFile(join(root, 'settings.json'), 'utf8')),
+          {defaultProvider: 'ollama', defaultModel: choice.id, theme: 'light'});
+      }
       assert.equal(await readFile(join(root, 'auth.json'), 'utf8'), auth);
     } finally {
       releaseConfig.resolve(); releaseAuth.resolve(); backgroundChecking.resolve();

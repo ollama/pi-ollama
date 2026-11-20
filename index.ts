@@ -1,5 +1,5 @@
 import type {ExtensionAPI, ExtensionContext, SessionStartEvent} from '@earendil-works/pi-coding-agent';
-import {buildSessionContext, getAgentDir, ModelRuntime, parseArgs, readStoredCredential} from '@earendil-works/pi-coding-agent';
+import {buildSessionContext, getAgentDir, ModelRuntime, parseArgs, readStoredCredential, SettingsManager} from '@earendil-works/pi-coding-agent';
 import {InMemoryCredentialStore, InMemoryModelsStore} from '@earendil-works/pi-ai';
 import {join} from 'node:path';
 import {Catalog, CLOUD_HOST, CLOUD_PREFIX, CLOUD_PROVIDER, DEFAULT_HOST, PROVIDER, cloudModelId, isCloud, serverURL} from './src/catalog.ts';
@@ -10,7 +10,7 @@ import {promptCloudKey} from './src/key-input.ts';
 import {migrateCloudCredential} from './src/auth-migration.ts';
 import {migrateCloudSettings} from './src/settings-migration.ts';
 import {hasCloudKey, launchDefaultSetup, launchFailure, wantsCloudMetadata} from './src/launch.ts';
-import {rememberLastModel} from './src/remember-model.ts';
+import {checkSettings, writeDefaultModel} from './src/default-model.ts';
 
 export default async function ollama(pi: ExtensionAPI) {
   const migratedLaunchModels = await migrateLaunchModels(getAgentDir());
@@ -34,6 +34,7 @@ export default async function ollama(pi: ExtensionAPI) {
   // submission so old images do not block later text prompts or model switches.
   let hasSubmittedImages = false;
   let uiContext: ExtensionContext | undefined;
+  let sessionReady = false;
   // Let Pi resolve manual server keys without access to stored Cloud credentials.
   const serverAuth = await ModelRuntime.create({modelsPath: join(getAgentDir(), 'models.json'),
     credentials: new InMemoryCredentialStore(), modelsStore: new InMemoryModelsStore(), refreshOnCreate: false});
@@ -48,18 +49,13 @@ export default async function ollama(pi: ExtensionAPI) {
   serverAuth.registerNativeProvider({...provider, auth: {}});
   pi.registerProvider(provider);
   const defaultSetup = launchDefaultSetup(pi);
-  const rememberedModel = rememberLastModel();
   if (defaultSetup) pi.on('input', async (_, ctx) => {
     await saveDefaultFromSession(ctx);
     if (!defaultSetup.waiting) return;
     ctx.ui.notify('Use /model to choose your default model first.', 'info');
     return {action: 'handled'};
   });
-  pi.on('session_shutdown', async (event, ctx) => {
-    if (defaultSetup) await saveDefaultFromSession(ctx);
-    await rememberedModel.shutdown(event, ctx);
-  });
-  pi.on('agent_start', (_, ctx) => rememberedModel.use(ctx));
+  if (defaultSetup) pi.on('session_shutdown', (_, ctx) => saveDefaultFromSession(ctx));
 
   let preparing: Promise<void> | undefined;
   async function prepareSelected(ctx: ExtensionContext) {
@@ -84,7 +80,6 @@ export default async function ollama(pi: ExtensionAPI) {
       const refreshed = ctx.modelRegistry.find(source.provider, selected.id);
       if (refreshed && refreshed.contextWindow !== selected.contextWindow && ctx.model?.provider === selected.provider && ctx.model.id === selected.id) {
         await pi.setModel(refreshed);
-        rememberedModel.internal(ctx);
       }
       source.guard(refreshed ?? selected);
     } catch (error) {
@@ -164,21 +159,31 @@ export default async function ollama(pi: ExtensionAPI) {
     }
   }
   pi.on('session_start', async (event, ctx) => {
+    sessionReady = false;
     try { await startSession(event, ctx); }
-    finally { rememberedModel.start(ctx); }
+    finally { sessionReady = true; }
   });
   pi.on('model_select', async (event, ctx) => {
-    const internalRefresh = !!preparing;
+    // Startup restoration and context refreshes can also call pi.setModel().
+    const saveDefault = sessionReady && !preparing && ctx.mode === 'tui'
+      && (event.source === 'set' || event.source === 'cycle');
     const failure = await prepareSelected(ctx);
     if (failure && ctx.mode === 'tui') ctx.ui.notify(failure.message, 'error');
-    if (!failure && !internalRefresh && (event.source === 'set' || event.source === 'cycle')) {
-      try {
-        if (await defaultSetup?.select(ctx.model, ctx.scopedModels)) ctx.ui.notify('Default model saved.', 'info');
-      } catch (error) {
-        ctx.ui.notify(error instanceof Error ? error.message : String(error), 'error');
+    const model = ctx.model;
+    if (!saveDefault || failure || !model || model.provider === 'unknown') return;
+    if (model.provider !== event.model.provider || model.id !== event.model.id) return;
+    try {
+      if (defaultSetup?.waiting && await defaultSetup.select(model, ctx.scopedModels)) {
+        ctx.ui.notify('Default model saved.', 'info');
+        return;
       }
+      const settings = SettingsManager.create(ctx.cwd, getAgentDir(), {projectTrusted: false});
+      checkSettings(settings);
+      if (settings.getDefaultProvider() === model.provider && settings.getDefaultModel() === model.id) return;
+      await writeDefaultModel(settings, model, ctx.scopedModels);
+    } catch (error) {
+      ctx.ui.notify(error instanceof Error ? error.message : String(error), 'warning');
     }
-    if (!failure) await rememberedModel.select(ctx, internalRefresh);
   });
   pi.on('before_agent_start', async (event, ctx) => {
     hasSubmittedImages = event.messageType === 'user' && !!event.images?.length;

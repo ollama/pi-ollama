@@ -10,7 +10,7 @@ Requires Pi 1.5.2+.
 pi install https://github.com/ollama/pi-ollama
 ```
 
-Pi remembers your `/model` selection for the next time you open it.
+Switch models with `/model` to set the default for new Pi sessions.
 
 ## Local
 
