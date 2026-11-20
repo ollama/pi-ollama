@@ -2,7 +2,7 @@ name: Windows
 
 on:
   push:
-    branches: [main, codex/windows-plugin-tests, codex/remember-last-model]
+    branches: [main, codex/windows-plugin-tests, codex/remember-last-model-integration]
   pull_request:
 
 permissions:
