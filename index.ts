@@ -1,5 +1,5 @@
 import type {ExtensionAPI, ExtensionContext} from '@earendil-works/pi-coding-agent';
-import {getAgentDir, ModelRuntime, readStoredCredential} from '@earendil-works/pi-coding-agent';
+import {buildSessionContext, getAgentDir, ModelRuntime, parseArgs, readStoredCredential} from '@earendil-works/pi-coding-agent';
 import {InMemoryCredentialStore, InMemoryModelsStore} from '@earendil-works/pi-ai';
 import {join} from 'node:path';
 import {Catalog, CLOUD_HOST, CLOUD_PREFIX, CLOUD_PROVIDER, DEFAULT_HOST, PROVIDER, cloudModelId, isCloud, serverURL} from './src/catalog.ts';
@@ -111,13 +111,21 @@ export default async function ollama(pi: ExtensionAPI) {
       if (ctx.mode === 'tui') ctx.ui.notify(notice, 'warning');
       else process.stderr.write(`Ollama: ${notice}\n`);
     }
-    // Old sessions keep their history; replace only the retired provider selection.
-    const previous = ctx.sessionManager?.getBranch().slice().reverse().find(entry => entry.type === 'model_change');
+    const branch = ctx.sessionManager?.getBranch().slice().reverse() ?? [];
+    const previous = buildSessionContext(branch, branch[0]?.id ?? null).model;
+    const selection = branch.find(entry => entry.type === 'model_change');
+    const virtualSelection = selection && ctx.modelRegistry.find(selection.provider, selection.modelId)?.api === 'virtual';
     const modelOverride = process.argv.some(arg => ['--model', '--provider', '-m'].includes(arg) || /^--(?:model|provider)=/.test(arg));
-    if (previous?.type === 'model_change' && previous.provider === CLOUD_PROVIDER
-      && !modelOverride) {
-      const replacement = ctx.modelRegistry.find(PROVIDER, cloudModelId(previous.modelId));
-      if (replacement) await pi.setModel(replacement);
+    const savedId = previous?.provider === CLOUD_PROVIDER ? cloudModelId(previous.modelId)
+      : previous?.provider === PROVIDER ? previous.modelId : undefined;
+    if (savedId && !virtualSelection && !modelOverride && (ctx.model?.provider !== PROVIDER || ctx.model.id !== savedId)) {
+      // Pi 1.5.2 can select from an unfinished startup auth snapshot. Recheck
+      // Ollama before restoring this conversation, without saving a default.
+      await ctx.modelRegistry.refresh({providers: [PROVIDER], allowNetwork: false});
+      const replacement = ctx.modelRegistry.find(PROVIDER, savedId);
+      const savedThinking = branch.find(entry => entry.type === 'thinking_level_change')?.thinkingLevel;
+      const thinking = parseArgs([...(savedThinking ? ['--thinking', savedThinking] : []), ...process.argv.slice(2)]).thinking;
+      if (replacement && await pi.setModel(replacement) && thinking) pi.setThinkingLevel(thinking);
     }
     if (migratedLaunchModels) {
       // Pi may have selected a model from its pre-migration snapshot. Refresh

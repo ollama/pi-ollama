@@ -15,7 +15,7 @@ test('installed plugin handles images, tools, controls, continuation and errors 
   const agent = join(root, 'agent');
   const project = join(root, 'project with spaces');
   const probe = join(root, 'requests.jsonl');
-  const session = join(root, 'conversation.jsonl');
+  const session = join(root, 'sessions', 'conversation.jsonl');
   const local = 'fixture-vision:latest';
   const cloud = 'fixture:cloud';
   const requests: Record<string, any>[] = [];
@@ -83,7 +83,8 @@ test('installed plugin handles images, tools, controls, continuation and errors 
   const observer = join(root, 'observer.ts');
   const base = ['--no-skills', '--no-prompt-templates', '--no-themes', '--no-context-files', '--tools', 'read', '-e', observer];
   const turn = async (args: string[], prompt = 'Remember WINDOWS-42. Reply READY.') => {
-    const result = await run([...base, '--session', session, ...args, '-p', prompt]);
+    const sessionArgs = args.includes('--continue') ? [] : ['--session', session];
+    const result = await run([...base, ...sessionArgs, ...args, '-p', prompt]);
     const diagnostics = result.code ? JSON.stringify({args, paths,
       settings: JSON.parse(await readFile(join(agent, 'settings.json'), 'utf8')),
       probes: await readFile(probe, 'utf8').catch(() => ''),
@@ -119,11 +120,19 @@ JSON.stringify({model:ctx.model?.id,contextWindow:ctx.model?.contextWindow})+'\\
     await t.test('file reads and thinking on', async () => {
       tool = true;
       try {
-        await turn(['--model', `ollama/${local}`, '--thinking', 'medium'], 'Read marker with spaces.txt with the read tool.');
+        await turn(['--thinking', 'medium'], 'Read marker with spaces.txt with the read tool.');
         assert.ok(requests.at(-1)?.messages.some((m: any) => m.role === 'tool' && JSON.stringify(m.content).includes('READ-WINDOWS-72')),
           'A real Pi read result reaches the next provider request');
         assert.equal(requests.at(-1)?.reasoning_effort, 'medium');
       } finally { tool = false; }
+    });
+    await t.test('local reopening and --continue preserve the model and thinking', async () => {
+      for (let attempt = 0; attempt < 5; attempt++) {
+        await turn(attempt % 2 ? ['--continue'] : []);
+        assert.equal(requests.at(-1)?.model, local);
+        assert.equal(requests.at(-1)?.reasoning_effort, 'medium');
+        assert.ok(JSON.stringify(requests.at(-1)?.messages).includes('WINDOWS-42'));
+      }
     });
     await t.test('server Cloud PNG and low/high controls', async () => {
       await turn(['--model', `ollama/${cloud}`, '--thinking', 'low', '@' + image]);
@@ -141,7 +150,7 @@ JSON.stringify({model:ctx.model?.id,contextWindow:ctx.model?.contextWindow})+'\\
     });
     await t.test('reopening preserves the switched model and history', async () => {
       for (let attempt = 0; attempt < 5; attempt++) {
-        await turn([]);
+        await turn(attempt % 2 ? ['--continue'] : []);
         assert.equal(requests.at(-1)?.model, cloud, 'Restarting Pi preserves the switched model');
         assert.equal(requests.at(-1)?.reasoning_effort, 'high');
         assert.ok(JSON.stringify(requests.at(-1)?.messages).includes('WINDOWS-42'), 'The continued conversation retains earlier input');

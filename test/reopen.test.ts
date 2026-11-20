@@ -1,0 +1,137 @@
+import assert from 'node:assert/strict';
+import {mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import test from 'node:test';
+import {ModelRegistry, ModelRuntime} from '@earendil-works/pi-coding-agent';
+import type {ExtensionAPI, ExtensionContext, SessionEntry} from '@earendil-works/pi-coding-agent';
+import {InMemoryCredentialStore, InMemoryModelsStore} from '@earendil-works/pi-ai';
+import type {Api, Model, Provider} from '@earendil-works/pi-ai';
+import ollama from '../index.ts';
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return {promise, resolve};
+}
+
+test('a reopened Ollama session recovers while Pi startup availability is still pending', {timeout: 15000}, async t => {
+  // Pi 1.5.2 starts an automatic refresh at provider registration, then awaits
+  // another refresh. Reordered filesystem completions on Windows can let the
+  // awaited pass return before the newer pass publishes an auth snapshot.
+  const {ModelConfig} = await import(new URL('./core/model-config.js', import.meta.resolve('@earendil-works/pi-coding-agent')).href) as {
+    ModelConfig: {load(path?: string): Promise<unknown>};
+  };
+  for (const scenario of [
+    {name: 'local and explicit thinking', id: 'fixture:latest', thinking: 'medium', args: ['--thinking', 'medium']},
+    {name: 'server Cloud and another provider fallback', id: 'fixture:cloud', thinking: 'high', args: []},
+    {name: 'direct Cloud', id: 'cloud/fixture', thinking: 'high', args: []},
+    {name: 'legacy Cloud conversation', id: 'cloud/fixture', thinking: 'high', args: [], legacy: true},
+    {name: 'explicit model stays selected', id: 'fixture:latest', thinking: 'off', args: ['--model', 'other/keep'], skip: true},
+    {name: 'another provider conversation stays selected', id: 'fixture:latest', thinking: 'off', args: [], skip: true, other: true},
+  ]) await t.test(scenario.name, async () => {
+    const root = await mkdtemp(join(tmpdir(), 'pi-reopen-'));
+    const previousEnv = {...process.env};
+    const originalArgv = process.argv;
+    const originalFetch = globalThis.fetch;
+    const originalLoad = ModelConfig.load;
+    const releaseConfig = deferred(), backgroundChecking = deferred(), releaseAuth = deferred();
+    let runtime: ModelRuntime | undefined;
+    let provider!: Provider<'openai-completions'>;
+    let selected: Model<Api>;
+    let thinking: ReturnType<ExtensionAPI['getThinkingLevel']> = 'off';
+    const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => Promise<unknown>>();
+    process.env.PI_CODING_AGENT_DIR = root;
+    process.env.OLLAMA_HOST = 'http://server.example.test';
+    delete process.env.OLLAMA_API_KEY;
+    delete process.env.OLLAMA_LAUNCH_PI;
+    process.argv = [process.execPath, 'pi', '--continue', ...scenario.args];
+    const settings = JSON.stringify({defaultProvider: 'other', defaultModel: 'keep', theme: 'light'});
+    const auth = JSON.stringify(scenario.id.startsWith('cloud/') ? {ollama: {type: 'api_key', key: 'fixture-cloud-key'}} : {});
+    const timestamp = new Date().toISOString();
+    const branch: SessionEntry[] = [
+      {type: 'model_change', id: 'saved-model', parentId: null, timestamp,
+        provider: scenario.other ? 'other' : scenario.legacy ? 'ollama-cloud' : 'ollama',
+        modelId: scenario.legacy ? 'fixture' : scenario.id},
+      {type: 'thinking_level_change', id: 'saved-thinking', parentId: 'saved-model', timestamp, thinkingLevel: scenario.args.length ? 'off' : 'high'},
+    ];
+    globalThis.fetch = async (input, init) => {
+      const request = new Request(input, init);
+      const url = new URL(request.url);
+      if (url.pathname === '/api/me') return Response.json({error: 'Unauthorized'}, {status: 401});
+      if (url.pathname === '/api/tags') return Response.json({models: url.origin === 'https://ollama.com'
+        ? [{name: 'fixture'}] : [{name: 'fixture:latest'}, {name: 'fixture:cloud', remote_model: 'fixture'}]});
+      if (url.pathname === '/api/ps') return Response.json({models: [{name: 'fixture:latest', context_length: 65536}]});
+      if (url.pathname === '/api/show') return Response.json({capabilities: ['completion'],
+        thinking: {values: [false, true, 'low', 'high']}, model_info: {'fixture.context_length': 262144}});
+      throw new Error('Unexpected fixture endpoint');
+    };
+    const ctx = {
+      get model() { return selected; },
+      hasUI: false, mode: 'print', sessionManager: {getBranch: () => branch},
+      get modelRegistry() { return new ModelRegistry(runtime!); },
+    } as unknown as ExtensionContext;
+    const pi = {
+      registerProvider(value: Provider<'openai-completions'>) { provider = value; },
+      on(name: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<unknown>) { handlers.set(name, handler); },
+      async setModel(model: Model<Api>) {
+        if (!runtime!.hasConfiguredAuth(model.provider)) return false;
+        selected = model;
+        thinking = 'off';
+        return true;
+      },
+      getThinkingLevel: () => thinking,
+      setThinkingLevel(value: typeof thinking) { thinking = value; },
+    } as unknown as ExtensionAPI;
+    try {
+      await writeFile(join(root, 'settings.json'), settings);
+      await writeFile(join(root, 'auth.json'), auth, {mode: 0o600});
+      await ollama(pi);
+      const credentials = new InMemoryCredentialStore();
+      if (scenario.id.startsWith('cloud/')) await credentials.modify('ollama', async () => ({type: 'api_key', key: 'fixture-cloud-key'}));
+      runtime = await ModelRuntime.create({credentials,
+        modelsStore: new InMemoryModelsStore(), modelsPath: null, refreshOnCreate: false});
+      selected = {...provider.getModels()[0], provider: scenario.name.includes('fallback') || scenario.skip ? 'other' : 'unknown', id: 'keep'};
+      let loads = 0, checks = 0;
+      ModelConfig.load = async path => {
+        const n = ++loads;
+        const value = await originalLoad(path);
+        if (n === 1) await releaseConfig.promise;
+        return value;
+      };
+      const originalCheck = provider.auth.apiKey!.check!;
+      runtime.registerNativeProvider({...provider, auth: {apiKey: {...provider.auth.apiKey!, async check(input) {
+        const n = ++checks;
+        if (n <= 2) { releaseConfig.resolve(); await backgroundChecking.promise; }
+        else if (n <= 4) { backgroundChecking.resolve(); await releaseAuth.promise; }
+        return originalCheck(input);
+      }}}});
+      await runtime.refresh({allowNetwork: false});
+      assert.ok(runtime.getModel('ollama', scenario.id), 'The saved model is discovered');
+      assert.equal(runtime.hasConfiguredAuth('ollama'), false, 'The startup race is forced before the plugin hook');
+      assert.equal(runtime.getAvailableSnapshot().filter(model => model.provider === 'ollama').length, 0);
+      const initial = selected;
+      await handlers.get('session_start')!({reason: 'startup'}, ctx);
+      if (scenario.skip) {
+        assert.equal(selected, initial, 'Recovery must respect an explicit choice or another provider conversation');
+      } else {
+        assert.equal(selected.provider, 'ollama');
+        assert.equal(selected.id, scenario.id);
+        assert.equal(thinking, scenario.thinking);
+        assert.equal(runtime.hasConfiguredAuth('ollama'), true);
+      }
+      assert.equal(await readFile(join(root, 'settings.json'), 'utf8'), settings);
+      assert.equal(await readFile(join(root, 'auth.json'), 'utf8'), auth);
+    } finally {
+      releaseConfig.resolve(); releaseAuth.resolve(); backgroundChecking.resolve();
+      if (runtime) await runtime.getAvailable();
+      ModelConfig.load = originalLoad;
+      globalThis.fetch = originalFetch;
+      process.argv = originalArgv;
+      for (const name of ['PI_CODING_AGENT_DIR', 'OLLAMA_HOST', 'OLLAMA_API_KEY', 'OLLAMA_LAUNCH_PI']) {
+        if (previousEnv[name] === undefined) delete process.env[name]; else process.env[name] = previousEnv[name];
+      }
+      await rm(root, {recursive: true, force: true, maxRetries: 3});
+    }
+  });
+});
