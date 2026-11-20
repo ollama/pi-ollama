@@ -1,57 +1,43 @@
 # Ollama for Pi
 
-Use Ollama Cloud directly from Pi, with local models if you want them.
+Use local and Cloud Ollama models in [Pi](https://pi.dev/).
 Still an early prototype.
 
-## Get started
+## Install
 
-With Pi 1.5.2 installed:
+Requires Pi 1.5.2 or newer.
 
 ```sh
-git clone https://github.com/ollama/pi-ollama.git
-cd pi-ollama
-pi install "$PWD"
+pi install https://github.com/ollama/pi-ollama
+```
+
+Install once. Afterward, open Pi with `pi`.
+
+## Local models
+
+With [Ollama](https://ollama.com/download) installed and running, pull a model,
+for example:
+
+```sh
+ollama pull gemma4:12b
 pi
 ```
 
-That's a one-time install. Afterward, just run `pi`.
+In Pi, run `/model` and choose an Ollama model marked **local**. No API key is needed.
 
-Use `/model` to choose an Ollama model. Press Ctrl+S in the picker to save it as
-Pi's default. `pi --continue` resumes the conversation with its saved model.
+## Cloud models
 
-In the updated Launch flow, `ollama launch pi` keeps your saved default. If
-there isn't one, choose a model with `/model`; that first choice is saved as
-the default. An explicit `ollama launch pi --model <model>` is just for that run.
-
-If you previously used `ollama launch pi`, the plugin migrates its old config
-automatically and keeps a backup. Your manual models and Pi defaults stay in place.
-
-In Pi:
+Open Pi with `pi`, then run:
 
 ```text
 /login ollama
-/model
 ```
 
-Create a key at [ollama.com/settings/keys](https://ollama.com/settings/keys),
-paste it into the hidden field, then choose a Cloud model. Pi remembers the key.
-You don't need to install or run Ollama for Cloud.
+Paste an [Ollama API key](https://ollama.com/settings/keys) when prompted.
+Run `/model` and choose a Cloud model whose ID starts with `cloud/`. Pi remembers the key.
+No Ollama installation or running server is needed.
 
-For scripts, the plugin also reads `OLLAMA_API_KEY`. Cloud models use IDs such
-as `ollama/cloud/glm-5.3-flash`.
+To use Cloud through a running Ollama server, run `ollama signin` in your
+terminal, then open Pi. Its Cloud models appear in `/model` without pulling them.
 
-```sh
-pi --model ollama/cloud/glm-5.3-flash -p "Explain this project"
-```
-
-### Local models
-
-If Ollama is running, its installed models also appear in `/model`. Local models
-don't need an API key. Installed model names stay the same, such as
-`ollama/gemma4:12b`. Cloud models through that server reuse its existing Ollama
-sign-in; run `ollama signin` on the server if needed.
-Once signed in, all available Cloud chat models appear too, without pulling them first.
-Local and Cloud models share the Ollama provider in `/model`.
-
-The model picker labels models as local or Cloud, and Vision or Text only.
-No manual `models.json` needed.
+Use `/model` to switch models. Press Ctrl+S in the picker to save a default.
