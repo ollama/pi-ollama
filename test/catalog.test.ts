@@ -26,7 +26,21 @@ test('loaded allocation wins over architecture maximum, only for the matching di
   assert.equal(model.compat?.maxTokensField, 'max_tokens');
   assert.deepEqual(model.input, ['text', 'image']);
   assert.equal(modelFrom(local, 'http://localhost:11434', {name: 'local:latest', digest: 'older', context_length: 65536})!.contextWindow, 262144);
+  assert.equal(modelFrom(local, 'http://localhost:11434', {name: 'local:latest', digest: 'a', context_length: 524288})!.contextWindow, 262144);
   assert.equal(modelFrom({...local, show: {capabilities: ['embedding']}}, 'http://localhost:11434'), undefined);
+});
+
+test('active allocation supplies context when architecture metadata is missing', () => {
+  const entry: Entry = {tag: {name: 'inkling-2-mini:latest', digest: 'a'}, show: {capabilities: ['completion']}};
+  const allocation = {name: entry.tag.name, digest: 'a', context_length: 262144};
+  const host = 'http://localhost:11434';
+  assert.equal(modelFrom(entry, host, allocation)?.contextWindow, 262144);
+  assert.equal(modelFrom(entry, host), undefined);
+  assert.equal(modelFrom(entry, host, {...allocation, digest: 'older'}), undefined);
+  for (const context_length of [0, -1, 1.5, NaN, Infinity]) {
+    assert.equal(modelFrom(entry, host, {...allocation, context_length}), undefined);
+  }
+  assert.equal(modelFrom({...entry, show: {capabilities: ['embedding']}}, host, allocation), undefined);
 });
 
 test('context comes from the generation architecture, not a vision encoder', () => {
