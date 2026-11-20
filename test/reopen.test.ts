@@ -15,7 +15,7 @@ function deferred() {
   return {promise, resolve};
 }
 
-test('a reopened Ollama session recovers while Pi startup availability is still pending', {timeout: 15000}, async t => {
+test('Pi restores Ollama models when startup availability is still pending', {timeout: 15000}, async t => {
   // Pi 1.5.2 starts an automatic refresh at provider registration, then awaits
   // another refresh. Reordered filesystem completions on Windows can let the
   // awaited pass return before the newer pass publishes an auth snapshot.
@@ -29,6 +29,8 @@ test('a reopened Ollama session recovers while Pi startup availability is still 
     {name: 'legacy Cloud conversation', id: 'cloud/fixture', thinking: 'high', args: [], legacy: true},
     {name: 'explicit model stays selected', id: 'fixture:latest', thinking: 'off', args: ['--model', 'other/keep'], skip: true},
     {name: 'another provider conversation stays selected', id: 'fixture:latest', thinking: 'off', args: [], skip: true, other: true},
+    {name: 'new session uses the saved Ollama default', id: 'fixture:cloud', thinking: 'low', args: ['--thinking', 'low'], fresh: true},
+    {name: 'new session respects the model scope', id: 'fixture:cloud', thinking: 'off', args: ['--models', 'other/keep'], fresh: true, scoped: true, skip: true},
   ]) await t.test(scenario.name, async () => {
     const root = await mkdtemp(join(tmpdir(), 'pi-reopen-'));
     const previousEnv = {...process.env};
@@ -45,16 +47,20 @@ test('a reopened Ollama session recovers while Pi startup availability is still 
     process.env.OLLAMA_HOST = 'http://server.example.test';
     delete process.env.OLLAMA_API_KEY;
     delete process.env.OLLAMA_LAUNCH_PI;
-    process.argv = [process.execPath, 'pi', '--continue', ...scenario.args];
-    const settings = JSON.stringify({defaultProvider: 'other', defaultModel: 'keep', theme: 'light'});
+    process.argv = [process.execPath, 'pi', ...(scenario.fresh ? [] : ['--continue']), ...scenario.args];
+    const defaults = {defaultProvider: scenario.fresh ? 'ollama' : 'other',
+      defaultModel: scenario.fresh ? scenario.id : 'keep', theme: 'light'};
+    const settings = JSON.stringify(defaults);
     const auth = JSON.stringify(scenario.id.startsWith('cloud/') ? {ollama: {type: 'api_key', key: 'fixture-cloud-key'}} : {});
     const timestamp = new Date().toISOString();
     const branch: SessionEntry[] = [
       {type: 'model_change', id: 'saved-model', parentId: null, timestamp,
-        provider: scenario.other ? 'other' : scenario.legacy ? 'ollama-cloud' : 'ollama',
-        modelId: scenario.legacy ? 'fixture' : scenario.id},
+        provider: scenario.other || scenario.fresh ? 'other' : scenario.legacy ? 'ollama-cloud' : 'ollama',
+        modelId: scenario.fresh ? 'keep' : scenario.legacy ? 'fixture' : scenario.id},
       {type: 'thinking_level_change', id: 'saved-thinking', parentId: 'saved-model', timestamp, thinkingLevel: scenario.args.length ? 'off' : 'high'},
     ];
+    if (!scenario.fresh) branch.push({type: 'message', id: 'prior-prompt', parentId: 'saved-thinking', timestamp,
+      message: {role: 'user', content: 'Earlier prompt', timestamp: Date.now()}});
     globalThis.fetch = async (input, init) => {
       const request = new Request(input, init);
       const url = new URL(request.url);
@@ -69,13 +75,15 @@ test('a reopened Ollama session recovers while Pi startup availability is still 
     const ctx = {
       get model() { return selected; },
       cwd: root, hasUI: false, mode: scenario.interactive ? 'tui' : 'print',
-      scopedModels: [], ui: {notify() {}}, sessionManager: {getBranch: () => branch},
+      get scopedModels() { return scenario.scoped ? [{model: selected}] : []; },
+      ui: {notify() {}}, sessionManager: {getBranch: () => branch},
       get modelRegistry() { return new ModelRegistry(runtime!); },
     } as unknown as ExtensionContext;
     const pi = {
       registerTool() {},
       registerCommand() {},
       registerProvider(value: Provider<'openai-completions'>) { provider = value; },
+      getSettings: () => defaults,
       on(name: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<unknown>) { handlers.set(name, handler); },
       async setModel(model: Model<Api>) {
         if (!runtime!.hasConfiguredAuth(model.provider)) return false;
@@ -98,7 +106,7 @@ test('a reopened Ollama session recovers while Pi startup availability is still 
       if (scenario.id.startsWith('cloud/')) await credentials.modify('ollama', async () => ({type: 'api_key', key: 'fixture-cloud-key'}));
       runtime = await ModelRuntime.create({credentials,
         modelsStore: new InMemoryModelsStore(), modelsPath: null, refreshOnCreate: false});
-      selected = {...provider.getModels()[0], provider: scenario.name.includes('fallback') || scenario.skip ? 'other' : 'unknown', id: 'keep'};
+      selected = {...provider.getModels()[0], provider: scenario.name.includes('fallback') || scenario.skip || scenario.fresh ? 'other' : 'unknown', id: 'keep'};
       let loads = 0, checks = 0;
       ModelConfig.load = async path => {
         const n = ++loads;
@@ -120,7 +128,7 @@ test('a reopened Ollama session recovers while Pi startup availability is still 
       const initial = selected;
       await handlers.get('session_start')!({reason: 'startup'}, ctx);
       if (scenario.skip) {
-        assert.equal(selected, initial, 'Recovery must respect an explicit choice or another provider conversation');
+        assert.equal(selected, initial, 'Recovery must respect a model override, scope, or another provider conversation');
       } else {
         assert.equal(selected.provider, 'ollama');
         assert.equal(selected.id, scenario.id);

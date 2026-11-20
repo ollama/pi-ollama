@@ -118,18 +118,28 @@ export default async function ollama(pi: ExtensionAPI) {
       else process.stderr.write(`Ollama: ${notice}\n`);
     }
     const branch = ctx.sessionManager?.getBranch().slice().reverse() ?? [];
-    const previous = buildSessionContext(branch, branch[0]?.id ?? null).model;
-    const selection = branch.find(entry => entry.type === 'model_change');
+    const session = buildSessionContext(branch, branch[0]?.id ?? null);
+    const freshStartup = event.reason === 'startup' && session.messages.length === 0;
+    let saved = session.model;
+    if (freshStartup) {
+      const {defaultProvider, defaultModel} = pi.getSettings();
+      saved = defaultProvider && defaultModel ? {provider: defaultProvider, modelId: defaultModel} : null;
+    }
+    const selection = freshStartup ? undefined : branch.find(entry => entry.type === 'model_change');
     const virtualSelection = selection && ctx.modelRegistry.find(selection.provider, selection.modelId)?.api === 'virtual';
     const modelOverride = process.argv.some(arg => ['--model', '--provider', '-m'].includes(arg) || /^--(?:model|provider)=/.test(arg));
-    const savedId = previous?.provider === CLOUD_PROVIDER ? cloudModelId(previous.modelId)
-      : previous?.provider === PROVIDER ? previous.modelId : undefined;
-    if (savedId && !virtualSelection && !modelOverride && (ctx.model?.provider !== PROVIDER || ctx.model.id !== savedId)) {
-      // Pi 1.5.2 can select from an unfinished startup auth snapshot. Recheck
-      // Ollama before restoring this conversation, without saving a default.
+    const savedId = saved?.provider === CLOUD_PROVIDER ? cloudModelId(saved.modelId)
+      : saved?.provider === PROVIDER ? saved.modelId : undefined;
+    const scope = freshStartup ? ctx.scopedModels : [];
+    const scopedChoice = scope.find(({model}) => model.provider === PROVIDER && model.id === savedId);
+    if (savedId && (!scope.length || scopedChoice) && !virtualSelection && !modelOverride
+      && (ctx.model?.provider !== PROVIDER || ctx.model.id !== savedId)) {
+      // Pi can select from an unfinished startup auth snapshot. Recheck
+      // Ollama before restoring the saved conversation model or default.
       await ctx.modelRegistry.refresh({providers: [PROVIDER], allowNetwork: false});
       const replacement = ctx.modelRegistry.find(PROVIDER, savedId);
-      const savedThinking = branch.find(entry => entry.type === 'thinking_level_change')?.thinkingLevel;
+      const savedThinking = freshStartup ? scopedChoice?.thinkingLevel
+        : branch.find(entry => entry.type === 'thinking_level_change')?.thinkingLevel;
       const thinking = parseArgs([...(savedThinking ? ['--thinking', savedThinking] : []), ...process.argv.slice(2)]).thinking;
       if (replacement && await pi.setModel(replacement) && thinking) pi.setThinkingLevel(thinking);
     }
