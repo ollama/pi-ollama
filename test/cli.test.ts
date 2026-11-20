@@ -8,7 +8,7 @@ import test from 'node:test';
 
 // Real Pi CLI and filesystem, with a controlled Ollama endpoint. This verifies
 // client compatibility, not real model inference or interactive terminal input.
-test('installed plugin handles images, tools, controls, continuation and errors in the Pi CLI', {timeout: 180000}, async () => {
+test('installed plugin handles images, tools, controls, continuation and errors in the Pi CLI', {timeout: 180000}, async t => {
   const repo = resolve(import.meta.dirname, '../..');
   const cli = join(repo, 'node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js');
   const root = await mkdtemp(join(tmpdir(), 'pi Windows paths '));
@@ -111,36 +111,52 @@ JSON.stringify({model:ctx.model?.id,contextWindow:ctx.model?.contextWindow})+'\\
     const saved = await readFile(join(agent, 'settings.json'), 'utf8');
     assert.ok(JSON.parse(saved).packages.length, 'Pi persists the local package installation');
 
-    await turn(['--model', `ollama/${local}`, '--thinking', 'off', '@' + image]);
-    assert.ok(JSON.stringify(requests.at(-1)?.messages).includes('data:image/'), 'Local route receives the PNG');
-    assert.equal(requests.at(-1)?.reasoning_effort, 'none');
-    tool = true;
-    await turn(['--thinking', 'medium'], 'Read marker with spaces.txt with the read tool.');
-    assert.ok(requests.at(-1)?.messages.some((m: any) => m.role === 'tool' && JSON.stringify(m.content).includes('READ-WINDOWS-72')),
-      'A real Pi read result reaches the next provider request');
-    assert.equal(requests.at(-1)?.reasoning_effort, 'medium');
-    tool = false;
-    await turn(['--model', `ollama/${cloud}`, '--thinking', 'low', '@' + image]);
-    assert.equal(requests.at(-1)?.model, cloud);
-    assert.equal(requests.at(-1)?.reasoning_effort, 'low');
-    assert.ok(JSON.stringify(requests.at(-1)?.messages).includes('data:image/'), 'Server Cloud route receives the PNG');
-    await turn(['--thinking', 'high']);
-    assert.equal(requests.at(-1)?.model, cloud, 'Restarting Pi preserves the switched model');
-    assert.equal(requests.at(-1)?.reasoning_effort, 'high');
-    assert.ok(JSON.stringify(requests.at(-1)?.messages).includes('WINDOWS-42'), 'The continued conversation retains earlier input');
-    const metadata = (await readFile(probe, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
-    assert.ok(metadata.some(m => m.model === local && m.contextWindow === 65536), 'Pi uses active allocation rather than advertised maximum');
-    assert.equal(JSON.parse(await readFile(join(agent, 'settings.json'), 'utf8')).defaultModel,
-      JSON.parse(saved).defaultModel, 'Explicit test selections preserve the user default');
-
-    for (const [code, guidance] of [[401, /ollama signin/], [403, /access/i], [404, /\/model/], [429, /usage/i], [503, /Try again/]] as const) {
-      status = code;
-      const before = requests.length;
-      const result = await run([...base, '--no-session', '--model', `ollama/${cloud}`, '-p', 'Reply READY.']);
-      assert.equal(result.code, 1, result.output);
-      assert.match(result.output, guidance);
-      assert.equal(requests.length, before + 1, 'Disabled retries produce one failing request');
-    }
+    await t.test('local PNG and thinking off', async () => {
+      await turn(['--model', `ollama/${local}`, '--thinking', 'off', '@' + image]);
+      assert.ok(JSON.stringify(requests.at(-1)?.messages).includes('data:image/'), 'Local route receives the PNG');
+      assert.equal(requests.at(-1)?.reasoning_effort, 'none');
+    });
+    await t.test('file reads and thinking on', async () => {
+      tool = true;
+      try {
+        await turn(['--model', `ollama/${local}`, '--thinking', 'medium'], 'Read marker with spaces.txt with the read tool.');
+        assert.ok(requests.at(-1)?.messages.some((m: any) => m.role === 'tool' && JSON.stringify(m.content).includes('READ-WINDOWS-72')),
+          'A real Pi read result reaches the next provider request');
+        assert.equal(requests.at(-1)?.reasoning_effort, 'medium');
+      } finally { tool = false; }
+    });
+    await t.test('server Cloud PNG and low/high controls', async () => {
+      await turn(['--model', `ollama/${cloud}`, '--thinking', 'low', '@' + image]);
+      assert.equal(requests.at(-1)?.model, cloud);
+      assert.equal(requests.at(-1)?.reasoning_effort, 'low');
+      assert.ok(JSON.stringify(requests.at(-1)?.messages).includes('data:image/'), 'Server Cloud route receives the PNG');
+      await turn(['--model', `ollama/${cloud}`, '--thinking', 'high']);
+      assert.equal(requests.at(-1)?.reasoning_effort, 'high');
+    });
+    await t.test('active context and unchanged default', async () => {
+      const metadata = (await readFile(probe, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+      assert.ok(metadata.some(m => m.model === local && m.contextWindow === 65536), 'Pi uses active allocation rather than advertised maximum');
+      assert.equal(JSON.parse(await readFile(join(agent, 'settings.json'), 'utf8')).defaultModel,
+        JSON.parse(saved).defaultModel, 'Explicit test selections preserve the user default');
+    });
+    await t.test('reopening preserves the switched model and history', async () => {
+      for (let attempt = 0; attempt < 5; attempt++) {
+        await turn([]);
+        assert.equal(requests.at(-1)?.model, cloud, 'Restarting Pi preserves the switched model');
+        assert.equal(requests.at(-1)?.reasoning_effort, 'high');
+        assert.ok(JSON.stringify(requests.at(-1)?.messages).includes('WINDOWS-42'), 'The continued conversation retains earlier input');
+      }
+    });
+    await t.test('request errors provide guidance and fail the command', async () => {
+      for (const [code, guidance] of [[401, /ollama signin/], [403, /access/i], [404, /\/model/], [429, /usage/i], [503, /Try again/]] as const) {
+        status = code;
+        const before = requests.length;
+        const result = await run([...base, '--no-session', '--model', `ollama/${cloud}`, '-p', 'Reply READY.']);
+        assert.equal(result.code, 1, result.output);
+        assert.match(result.output, guidance);
+        assert.equal(requests.length, before + 1, 'Disabled retries produce one failing request');
+      }
+    });
   } finally {
     server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));
