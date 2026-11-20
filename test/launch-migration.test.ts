@@ -35,7 +35,8 @@ test('Launch model metadata is backed up while manual models, overrides, auth, a
     });
     assert.equal(await readFile(join(root, 'settings.json'), 'utf8'), settings);
     assert.equal(await readFile(join(root, 'models.json.pre-ollama-plugin.bak'), 'utf8'), original);
-    assert.equal((await stat(join(root, 'models.json.pre-ollama-plugin.bak'))).mode & 0o777, 0o600);
+    // Windows uses ACLs rather than POSIX file permissions.
+    if (process.platform !== 'win32') assert.equal((await stat(join(root, 'models.json.pre-ollama-plugin.bak'))).mode & 0o777, 0o600);
     assert.equal(await readFile(join(root, 'models.json.pre-ollama-cloud.bak'), 'utf8'), original);
     const once = await readFile(join(root, 'models.json'), 'utf8');
     assert.equal(await migrateLaunchModels(root), false);
@@ -75,9 +76,9 @@ test('fresh and previously migrated Launch defaults no longer override Cloud URL
       assert.equal(runtime.getError(), undefined);
       assert.equal(await readFile(join(root, 'models.json.pre-ollama-plugin.bak'), 'utf8'), original);
       assert.equal(await readFile(join(root, 'models.json.pre-ollama-cloud.bak'), 'utf8'), before);
-      assert.equal((await stat(join(root, 'models.json.pre-ollama-cloud.bak'))).mode & 0o777, 0o600);
+      if (process.platform !== 'win32') assert.equal((await stat(join(root, 'models.json.pre-ollama-cloud.bak'))).mode & 0o777, 0o600);
       assert.equal(await migrateLaunchModels(root), false);
-    } finally { await rm(root, {recursive: true, force: true}); }
+    } finally { await rm(root, {recursive: true, force: true, maxRetries: 3}); }
   }
 });
 

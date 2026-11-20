@@ -17,7 +17,8 @@ test('the old Cloud credential moves into Ollama without losing server settings 
     assert.deepEqual(migrated.ollama, {type: 'api_key', key: 'fixture-legacy-key', env: {OLLAMA_HOST: 'http://server.example.test'}});
     assert.equal(migrated['ollama-cloud'], undefined);
     assert.deepEqual(migrated.other, other);
-    assert.equal((await stat(path)).mode & 0o777, 0o600);
+    // Windows uses ACLs; Node's mode bits do not represent POSIX permissions.
+    if (process.platform !== 'win32') assert.equal((await stat(path)).mode & 0o777, 0o600);
     await migrateCloudCredential(agentDir);
     assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), migrated);
     // An already-saved canonical key wins over the old prototype entry.
