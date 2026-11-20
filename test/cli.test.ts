@@ -19,11 +19,13 @@ test('installed plugin handles images, tools, controls, continuation and errors 
   const local = 'fixture-vision:latest';
   const cloud = 'fixture:cloud';
   const requests: Record<string, any>[] = [];
+  const paths: string[] = [];
   let status = 200;
   let tool = false;
   const server = createServer(async (req, res) => {
     try {
       let raw = '';
+      paths.push(req.url ?? '');
       for await (const part of req) raw += part;
       const body = raw ? JSON.parse(raw) : {};
       let value: unknown;
@@ -82,7 +84,14 @@ test('installed plugin handles images, tools, controls, continuation and errors 
   const base = ['--no-skills', '--no-prompt-templates', '--no-themes', '--no-context-files', '--tools', 'read', '-e', observer];
   const turn = async (args: string[], prompt = 'Remember WINDOWS-42. Reply READY.') => {
     const result = await run([...base, '--session', session, ...args, '-p', prompt]);
-    assert.equal(result.code, 0, result.output);
+    const diagnostics = result.code ? JSON.stringify({args, paths,
+      settings: JSON.parse(await readFile(join(agent, 'settings.json'), 'utf8')),
+      probes: await readFile(probe, 'utf8').catch(() => ''),
+      session: (await readFile(session, 'utf8').catch(() => '')).trim().split('\n').filter(Boolean).map(line => {
+        const e = JSON.parse(line);
+        return {type: e.type, cwd: e.cwd, provider: e.provider ?? e.message?.provider, model: e.modelId ?? e.message?.model};
+      })}) : '';
+    assert.equal(result.code, 0, result.output + '\n' + diagnostics);
     assert.match(result.output, /READY/);
   };
   try {
@@ -93,7 +102,9 @@ test('installed plugin handles images, tools, controls, continuation and errors 
     const image = join(project, 'image with spaces.png');
     await writeFile(image, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKElEQVR4nO3NsQ0AAAzCMP5/un0CNkuZ41wybXsHAAAAAAAAAAAAxR4yw/wuPL6QkAAAAABJRU5ErkJggg==', 'base64'));
     await writeFile(observer, `import {appendFileSync} from 'node:fs';
-export default function(pi) { pi.on('before_provider_request', (e,ctx) => appendFileSync(process.env.PI_CLI_PROBE,
+export default function(pi) {
+pi.on('session_start', (e,ctx) => appendFileSync(process.env.PI_CLI_PROBE,JSON.stringify({event:'start',model:ctx.model?.id})+'\\n'));
+pi.on('before_provider_request', (e,ctx) => appendFileSync(process.env.PI_CLI_PROBE,
 JSON.stringify({model:ctx.model?.id,contextWindow:ctx.model?.contextWindow})+'\\n')); }`);
     const installed = await run(['install', repo]);
     assert.equal(installed.code, 0, installed.output);
