@@ -1,6 +1,6 @@
 # Ollama for Pi
 
-Local and Cloud Ollama models in [Pi](https://pi.dev/). Early prototype.
+Use local and cloud Ollama models in [Pi](https://pi.dev/).
 
 ## Install
 
