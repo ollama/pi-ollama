@@ -75,7 +75,12 @@ test('manual server keys use Pi resolution while stored Cloud keys stay off serv
           models: [{id: 'generated', _launch: true}, {id, contextWindow: 8192, maxTokens: 512}],
         }}}));
         if (entry.cloud) await writeFile(join(root, 'auth.json'), JSON.stringify({ollama: {type: 'api_key', key: 'fixture-cloud-key'}}), {mode: 0o600});
-        await ollama({registerProvider(value: Provider<'openai-completions'>) { provider = value; }, on() {}} as unknown as ExtensionAPI);
+        await ollama({
+          registerProvider(value: Provider<'openai-completions'>) { provider = value; },
+          registerTool() {},
+          registerCommand() {},
+          on() {},
+        } as unknown as ExtensionAPI);
         const auth = await readFile(join(root, 'auth.json'), 'utf8');
         const config = await readFile(join(root, 'models.json'), 'utf8');
         const context = normalizeContext({messages: [{role: 'user', content: 'Reply READY.', timestamp: 0}]});

@@ -11,6 +11,7 @@ import {migrateCloudCredential} from './src/auth-migration.ts';
 import {migrateCloudSettings} from './src/settings-migration.ts';
 import {hasCloudKey, launchDefaultSetup, launchFailure, wantsCloudMetadata} from './src/launch.ts';
 import {checkSettings, writeDefaultModel} from './src/default-model.ts';
+import {registerWebTools} from './src/web-tools.ts';
 
 export default async function ollama(pi: ExtensionAPI) {
   const migratedLaunchModels = await migrateLaunchModels(getAgentDir());
@@ -48,6 +49,7 @@ export default async function ollama(pi: ExtensionAPI) {
   });
   serverAuth.registerNativeProvider({...provider, auth: {}});
   pi.registerProvider(provider);
+  registerWebTools(pi);
   const defaultSetup = launchDefaultSetup(pi);
   if (defaultSetup) pi.on('input', async (_, ctx) => {
     await saveDefaultFromSession(ctx);

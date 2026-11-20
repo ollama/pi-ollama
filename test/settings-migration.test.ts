@@ -55,7 +55,7 @@ test('Cloud settings migrate on plugin load without replacing canonical choices 
       if (url.pathname === '/api/ps') return Response.json({models: []});
       throw new Error('Unexpected fixture endpoint');
     };
-    const pi = {registerProvider() {}, on() {}} as unknown as ExtensionAPI;
+    const pi = {registerProvider() {}, registerTool() {}, registerCommand() {}, on() {}} as unknown as ExtensionAPI;
     try {
       await writeFile(path, original);
       await writeFile(join(agentDir, 'auth.json'), auth, {mode: 0o600});

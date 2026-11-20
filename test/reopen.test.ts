@@ -73,6 +73,8 @@ test('a reopened Ollama session recovers while Pi startup availability is still 
       get modelRegistry() { return new ModelRegistry(runtime!); },
     } as unknown as ExtensionContext;
     const pi = {
+      registerTool() {},
+      registerCommand() {},
       registerProvider(value: Provider<'openai-completions'>) { provider = value; },
       on(name: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<unknown>) { handlers.set(name, handler); },
       async setModel(model: Model<Api>) {
