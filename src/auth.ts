@@ -39,6 +39,11 @@ export function checkedKey(value: string): string {
   return key;
 }
 
+export async function resolveCloudKey(storedKey: string | undefined, environmentKey: () => string | undefined | Promise<string | undefined>): Promise<string | undefined> {
+  const value = storedKey ?? await environmentKey();
+  return value ? checkedKey(value) : undefined;
+}
+
 export type KeyPrompt = (interaction: ProviderAuthInteraction) => Promise<string>;
 
 export function cloudAuth(request: Fetch = globalThis.fetch, promptKey?: KeyPrompt): ProviderAuth {
@@ -53,9 +58,9 @@ export function cloudAuth(request: Fetch = globalThis.fetch, promptKey?: KeyProm
       return {type: 'api_key', key};
     },
     async resolve({credential, ctx}) {
-      const value = credential?.key ?? await ctx.env('OLLAMA_API_KEY');
-      if (!value) return undefined;
-      return {auth: {apiKey: checkedKey(value)}, source: credential?.key ? 'stored Ollama Cloud API key' : 'OLLAMA_API_KEY'};
+      const key = await resolveCloudKey(credential?.key, () => ctx.env('OLLAMA_API_KEY'));
+      if (!key) return undefined;
+      return {auth: {apiKey: key}, source: credential?.key ? 'stored Ollama Cloud API key' : 'OLLAMA_API_KEY'};
     },
   }};
 }

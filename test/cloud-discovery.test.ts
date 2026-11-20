@@ -52,7 +52,12 @@ test('Cloud discovery works with server sign-in, a saved key, or an environment 
       throw new Error('Unexpected fixture endpoint: ' + url.pathname);
     };
     try {
-      await ollama({registerProvider(value: Provider<'openai-completions'>) { provider = value; }, on() {}} as unknown as ExtensionAPI);
+      await ollama({
+        registerProvider(value: Provider<'openai-completions'>) { provider = value; },
+        registerTool() {},
+        registerCommand() {},
+        on() {},
+      } as unknown as ExtensionAPI);
       const runtime = await ModelRuntime.create({authPath: join(root, 'auth.json'), modelsPath: join(root, 'models.json'), refreshOnCreate: false});
       runtime.registerNativeProvider(provider);
       await runtime.refresh({providers: ['ollama'], allowNetwork: false});
