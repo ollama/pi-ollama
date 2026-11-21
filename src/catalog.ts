@@ -7,8 +7,18 @@ export const CLOUD_HOST = 'https://ollama.com';
 export const CLOUD_PREFIX = 'cloud/';
 export function cloudModelId(id: string): string { return CLOUD_PREFIX + id; }
 export const DEFAULT_HOST = 'http://127.0.0.1:11434';
-export const DEFAULT_OUTPUT_TOKENS = 4096;
+// Pi sends this as max_tokens. A flat 4096 is too small for reasoning models:
+// the turn can run out of output mid tool call, which fails the whole turn.
+// Scale with the context window instead - a quarter of it, between 4k and 32k -
+// so small local models keep a conservative cap while large Cloud models get
+// room to finish. Cloud models accept at least 64k output tokens.
+export const MIN_OUTPUT_TOKENS = 4096;
+export const MAX_OUTPUT_TOKENS = 32768;
 const LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
+
+export function outputTokens(contextWindow: number): number {
+  return Math.max(Math.min(MIN_OUTPUT_TOKENS, contextWindow), Math.min(MAX_OUTPUT_TOKENS, Math.floor(contextWindow / 4)));
+}
 
 export interface Tag {
   name: string;
@@ -82,7 +92,7 @@ export function modelFrom(entry: Entry, host: string, allocation?: Allocation, p
     reasoning: Object.values(map ?? {}).some(value => typeof value === 'string' && value !== 'none'),
     thinkingLevelMap: map,
     contextWindow,
-    maxTokens: Math.min(DEFAULT_OUTPUT_TOKENS, contextWindow),
+    maxTokens: outputTokens(contextWindow),
     // Provider compatibility, not a replacement for Pi's budgeting/compaction.
     compat: {maxTokensField: 'max_tokens', supportsStore: false},
     cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0},

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {advertisedContext, Catalog, modelFrom, serverURL, thinkingMap, type Entry} from '../src/catalog.ts';
+import {advertisedContext, Catalog, modelFrom, outputTokens, serverURL, thinkingMap, type Entry} from '../src/catalog.ts';
 import {explainError, MissingModelError, OllamaConnectionError} from '../src/errors.ts';
 
 const local: Entry = {tag: {name: 'local:latest', digest: 'a'}, show: {
@@ -27,6 +27,17 @@ test('loaded allocation wins over architecture maximum, only for the matching di
   assert.deepEqual(model.input, ['text', 'image']);
   assert.equal(modelFrom(local, 'http://localhost:11434', {name: 'local:latest', digest: 'older', context_length: 65536})!.contextWindow, 262144);
   assert.equal(modelFrom({...local, show: {capabilities: ['embedding']}}, 'http://localhost:11434'), undefined);
+});
+
+test('output tokens scale with the context window instead of a flat 4096', () => {
+  assert.equal(outputTokens(4096), 4096);
+  assert.equal(outputTokens(32768), 8192);
+  assert.equal(outputTokens(65536), 16384);
+  assert.equal(outputTokens(262144), 32768);
+  assert.equal(outputTokens(1_048_576), 32768);
+  const model = modelFrom(local, 'http://localhost:11434')!;
+  assert.equal(model.maxTokens, 32768);
+  assert.equal(modelFrom(local, 'http://localhost:11434', {name: 'local:latest', digest: 'a', context_length: 8192})!.maxTokens, 4096);
 });
 
 test('context comes from the generation architecture, not a vision encoder', () => {
