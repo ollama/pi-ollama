@@ -21,7 +21,7 @@ test('installed plugin handles images, tools, controls, continuation and errors 
   const requests: Record<string, any>[] = [];
   const paths: string[] = [];
   let status = 200;
-  let tool = false;
+  let tool: {name: string; parameters: Record<string, string>} | undefined;
   const server = createServer(async (req, res) => {
     try {
       let raw = '';
@@ -36,6 +36,11 @@ test('installed plugin handles images, tools, controls, continuation and errors 
         case '/api/show': value = {capabilities: ['completion', 'tools', 'vision'],
           thinking: {values: body.model === local ? [false, true] : ['low', 'high']},
           model_info: {'fixture.context_length': 262144}}; break;
+        case '/api/experimental/web_search':
+          assert.equal(req.headers.authorization, undefined);
+          assert.deepEqual(body, {query: 'Example Domain', max_results: 5});
+          value = {results: [{title: 'Example Domain', url: 'https://example.com/', content: 'WEB-RESULT-42'}]};
+          break;
         case '/v1/chat/completions': {
           requests.push(body);
           if (status !== 200) {
@@ -45,9 +50,9 @@ test('installed plugin handles images, tools, controls, continuation and errors 
             break;
           }
           const last = body.messages.at(-1);
-          const callTool = tool && last.role !== 'tool';
-          const delta = callTool ? {tool_calls: [{index: 0, id: 'read-fixture', type: 'function',
-            function: {name: 'read', arguments: JSON.stringify({path: 'marker with spaces.txt'})}}]}
+          const callTool = last.role === 'tool' ? undefined : tool;
+          const delta = callTool ? {tool_calls: [{index: 0, id: 'fixture-tool', type: 'function',
+            function: {name: callTool.name, arguments: JSON.stringify(callTool.parameters)}}]}
             : {content: 'READY'};
           const chunk = {id: 'fixture', object: 'chat.completion.chunk', created: 0, model: body.model,
             choices: [{index: 0, delta, finish_reason: null}]};
@@ -118,13 +123,13 @@ JSON.stringify({model:ctx.model?.id,contextWindow:ctx.model?.contextWindow})+'\\
       assert.equal(requests.at(-1)?.reasoning_effort, 'none');
     });
     await t.test('file reads and thinking on', async () => {
-      tool = true;
+      tool = {name: 'read', parameters: {path: 'marker with spaces.txt'}};
       try {
         await turn(['--thinking', 'medium'], 'Read marker with spaces.txt with the read tool.');
         assert.ok(requests.at(-1)?.messages.some((m: any) => m.role === 'tool' && JSON.stringify(m.content).includes('READ-WINDOWS-72')),
           'A real Pi read result reaches the next provider request');
         assert.equal(requests.at(-1)?.reasoning_effort, 'medium');
-      } finally { tool = false; }
+      } finally { tool = undefined; }
     });
     await t.test('local reopening and --continue preserve the model and thinking', async () => {
       for (let attempt = 0; attempt < 5; attempt++) {
@@ -193,6 +198,14 @@ export default function(pi) {
       assert.equal(headless.code, 0, headless.output);
       assert.equal(requests.length, before + 4);
       assert.deepEqual(declaredWebTools(requests.at(-1)!), ['ollama_cloud_web_fetch', 'ollama_cloud_web_search']);
+
+      tool = {name: 'ollama_cloud_web_search', parameters: {query: 'Example Domain'}};
+      try {
+        const search = await run([...args, '-e', legacy, '-p', '/web on', 'Search for Example Domain.']);
+        assert.equal(search.code, 0, search.output);
+        assert.ok(requests.at(-1)?.messages.some((message: any) => message.role === 'tool' &&
+          JSON.stringify(message.content).includes('WEB-RESULT-42')), 'Pi gets web results through the server without a Pi login');
+      } finally { tool = undefined; }
     });
   } finally {
     server.closeAllConnections();
