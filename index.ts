@@ -20,7 +20,8 @@ export default async function ollama(pi: ExtensionAPI) {
   const storedServer = readStoredCredential(PROVIDER);
   const storedHost = storedServer?.type === 'api_key' ? storedServer.env?.OLLAMA_HOST : undefined;
   const cloudConfigured = hasCloudKey();
-  const catalog = new Catalog(serverURL(process.env.OLLAMA_HOST || (typeof storedHost === 'string' ? storedHost : DEFAULT_HOST)));
+  const serverHost = serverURL(process.env.OLLAMA_HOST || (typeof storedHost === 'string' ? storedHost : DEFAULT_HOST));
+  const catalog = new Catalog(serverHost);
   const cloud = new Catalog(CLOUD_HOST, globalThis.fetch, true);
   async function discover(source: Catalog, timeout: number) {
     try { await source.refresh(undefined, AbortSignal.timeout(timeout)); }
@@ -49,7 +50,7 @@ export default async function ollama(pi: ExtensionAPI) {
   });
   serverAuth.registerNativeProvider({...provider, auth: {}});
   pi.registerProvider(provider);
-  registerWebTools(pi);
+  registerWebTools(pi, serverHost);
   const defaultSetup = launchDefaultSetup(pi);
   if (defaultSetup) pi.on('input', async (_, ctx) => {
     await saveDefaultFromSession(ctx);

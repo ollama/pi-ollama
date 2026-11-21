@@ -8,7 +8,8 @@ import {CLOUD_HOST, PROVIDER, type Fetch} from './catalog.ts';
 const searchTool = 'ollama_cloud_web_search';
 const fetchTool = 'ollama_cloud_web_fetch';
 const webTools = [searchTool, fetchTool] as const;
-const signIn = 'Run /login ollama or set OLLAMA_API_KEY.';
+const keyHelp = 'Use /login ollama or set OLLAMA_API_KEY for direct access.';
+const serverHelp = `Start Ollama or check OLLAMA_HOST. ${keyHelp}`;
 const searchResponse = Type.Object({results: Type.Array(Type.Object({
   title: Type.String(),
   url: Type.String(),
@@ -20,32 +21,38 @@ const fetchResponse = Type.Object({
   links: Type.Optional(Type.Union([Type.Array(Type.String()), Type.Null()])),
 });
 
-export function registerWebTools(pi: ExtensionAPI, request: Fetch = globalThis.fetch): void {
+export function registerWebTools(pi: ExtensionAPI, serverHost: string, request: Fetch = globalThis.fetch): void {
   async function call<T extends TSchema>(endpoint: 'web_search' | 'web_fetch', body: object, schema: T, signal?: AbortSignal) {
     // Model-specific configuration can contain a key for a different server.
     // Read only the Pi login credential for Ollama and the Ollama Cloud environment key.
     const stored = readStoredCredential(PROVIDER);
-    const key = await resolveCloudKey(stored?.type === 'api_key' ? stored.key : undefined, () => process.env.OLLAMA_API_KEY);
+    const savedKey = stored?.type === 'api_key' ? stored.key?.trim() : undefined;
+    const resolved = await resolveCloudKey(savedKey && savedKey !== 'ollama' ? savedKey : undefined,
+      () => process.env.OLLAMA_API_KEY?.trim());
+    const key = resolved === 'ollama' ? undefined : resolved;
+    const base = key ? `${CLOUD_HOST}/api` : `${serverHost}/api/experimental`;
     signal?.throwIfAborted();
-    if (!key || key === 'ollama') throw new Error(`Ollama web tools need an API key. ${signIn}`);
 
     const deadline = AbortSignal.timeout(30_000);
     const requestSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
     function checkAbort() {
       signal?.throwIfAborted();
-      if (deadline.aborted) throw new Error('The Ollama web request timed out. Try again.');
+      if (deadline.aborted) throw new Error(key ? 'The Ollama web request timed out. Try again.'
+        : `The Ollama server web request timed out. ${serverHelp}`);
     }
-    const response = await request(`${CLOUD_HOST}/api/${endpoint}`, {
+    const response = await request(`${base}/${endpoint}`, {
       method: 'POST',
-      headers: {'Content-Type': 'application/json', Authorization: `Bearer ${key}`},
+      headers: {'Content-Type': 'application/json', ...(key ? {Authorization: `Bearer ${key}`} : {})},
       body: JSON.stringify(body),
       signal: requestSignal,
       redirect: 'error',
     }).catch(() => {
       checkAbort();
-      throw new Error('Cannot reach Ollama web tools. Check your connection and try again.');
+      throw new Error(key ? 'Cannot reach Ollama web tools. Check your connection and try again.'
+        : `Cannot reach the Ollama server. ${serverHelp}`);
     });
-    if (response.status === 401) throw new Error(`Ollama rejected the web tools API key. ${signIn}`);
+    if (response.status === 401) throw new Error(key ? `Ollama rejected the web tools API key. ${keyHelp}`
+      : `Run ollama signin on the Ollama server to use its web tools. ${keyHelp}`);
     if (!response.ok) throw new Error(`Ollama web request failed (HTTP ${response.status}).`);
     const data: unknown = await response.json().catch(() => undefined);
     checkAbort();
