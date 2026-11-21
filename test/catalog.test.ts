@@ -34,6 +34,43 @@ test('context comes from the generation architecture, not a vision encoder', () 
   assert.equal(advertisedContext({model_info: {'clip.context_length': 1024, 'qwen.context_length': 262144}}), undefined);
 });
 
+test('the 64K output budget respects smaller output limits independently of context', () => {
+  const allocation = {name: local.tag.name, digest: 'a', context_length: 8192};
+  assert.equal(modelFrom(local, 'http://localhost:11434', allocation)!.maxTokens, 65536);
+  const known = modelFrom(local, 'http://localhost:11434', allocation, undefined, 32768)!;
+  assert.equal(known.contextWindow, 8192);
+  assert.equal(known.maxTokens, 32768);
+  assert.equal(modelFrom(local, 'http://localhost:11434', allocation, undefined, 1048576)!.maxTokens, 65536);
+  for (const invalid of [0, -1, 1.5, Infinity, NaN]) {
+    assert.equal(modelFrom(local, 'http://localhost:11434', allocation, undefined, invalid)!.maxTokens, 65536);
+  }
+});
+
+test('optional recommendations provide exact-model output limits and survive catalog publication', async () => {
+  let available = true;
+  const fetcher: typeof fetch = async input => {
+    const url = new URL(String(input));
+    if (url.pathname === '/api/tags') return Response.json({models: [local.tag, {name: 'unlisted:latest'}]});
+    if (url.pathname === '/api/show') return Response.json(local.show);
+    if (url.pathname === '/api/ps') return Response.json({models: []});
+    if (url.pathname === '/api/experimental/model-recommendations') return available
+      ? Response.json({recommendations: [
+        {model: local.tag.name, max_output_tokens: 32768},
+        {model: 'unlisted:latest', max_output_tokens: -1},
+      ]}) : new Response('Not found', {status: 404});
+    throw new Error('Unexpected endpoint');
+  };
+  const catalog = new Catalog('http://localhost:11434', fetcher);
+  await catalog.refresh();
+  assert.deepEqual(catalog.models().map(model => [model.id, model.maxTokens]), [[local.tag.name, 32768], ['unlisted:latest', 65536]]);
+  const published = new Catalog(catalog.host, fetcher);
+  published.adopt(catalog.fork());
+  assert.equal(published.models()[0].maxTokens, 32768);
+  available = false;
+  await published.refresh('http://another-server.test');
+  assert.ok(published.models().every(model => model.maxTokens === 65536), 'Missing optional metadata must restore the default budget');
+});
+
 test('copied aliases use one matching digest allocation while mismatches and ambiguous runners stay unknown', async () => {
   let allocations = [{name: 'original:latest', digest: 'a', context_length: 65536}];
   const catalog = new Catalog('http://localhost:11434', async input => {

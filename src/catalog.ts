@@ -7,7 +7,7 @@ export const CLOUD_HOST = 'https://ollama.com';
 export const CLOUD_PREFIX = 'cloud/';
 export function cloudModelId(id: string): string { return CLOUD_PREFIX + id; }
 export const DEFAULT_HOST = 'http://127.0.0.1:11434';
-export const DEFAULT_OUTPUT_TOKENS = 4096;
+export const DEFAULT_OUTPUT_TOKENS = 65536;
 const LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 
 export interface Tag {
@@ -25,6 +25,7 @@ export interface Show {
   remote_host?: string;
 }
 export interface Allocation {name: string; digest?: string; context_length?: number}
+interface Recommendation {model: string; max_output_tokens?: number}
 export interface Entry {tag: Tag; show: Show}
 export type Fetch = typeof globalThis.fetch;
 interface SkippedModel {id: string; reason: string}
@@ -61,7 +62,7 @@ export function isCloud(entry: Entry): boolean {
   return !!(entry.tag.remote_host || entry.tag.remote_model || entry.show.remote_host || entry.show.remote_model);
 }
 
-export function modelFrom(entry: Entry, host: string, allocation?: Allocation, provider = PROVIDER): Model<'openai-completions'> | undefined {
+export function modelFrom(entry: Entry, host: string, allocation?: Allocation, provider = PROVIDER, maxOutputTokens?: number): Model<'openai-completions'> | undefined {
   const capabilities = entry.show.capabilities ?? [];
   if (!capabilities.includes('completion')) return undefined;
   const maximum = advertisedContext(entry.show);
@@ -69,6 +70,7 @@ export function modelFrom(entry: Entry, host: string, allocation?: Allocation, p
   const allocated = allocation && (!entry.tag.digest || !allocation.digest || entry.tag.digest === allocation.digest)
     ? allocation.context_length : undefined;
   const contextWindow = Number.isSafeInteger(allocated) && Number(allocated) > 0 ? Math.min(maximum, Number(allocated)) : maximum;
+  const outputLimit = Number.isSafeInteger(maxOutputTokens) && Number(maxOutputTokens) > 0 ? Number(maxOutputTokens) : DEFAULT_OUTPUT_TOKENS;
   const map = thinkingMap(entry.show);
   const vision = capabilities.includes('vision');
   return {
@@ -82,7 +84,9 @@ export function modelFrom(entry: Entry, host: string, allocation?: Allocation, p
     reasoning: Object.values(map ?? {}).some(value => typeof value === 'string' && value !== 'none'),
     thinkingLevelMap: map,
     contextWindow,
-    maxTokens: Math.min(DEFAULT_OUTPUT_TOKENS, contextWindow),
+    // Default request budget, reduced by a published model output limit.
+    // Pi budgets context separately; models.json overrides retain precedence.
+    maxTokens: Math.min(DEFAULT_OUTPUT_TOKENS, outputLimit),
     // Provider compatibility, not a replacement for Pi's budgeting/compaction.
     compat: {maxTokensField: 'max_tokens', supportsStore: false},
     cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0},
@@ -99,6 +103,7 @@ export class Catalog {
   host: string;
   private entries: Entry[] = [];
   private allocations: Allocation[] = [];
+  private outputLimits = new Map<string, number>();
   private allocationRevision = 0;
   private allocationClock = {value: 0};
   private shows = new Map<string, Show>();
@@ -118,6 +123,7 @@ export class Catalog {
     if (next.host === this.host) {
       next.entries = this.entries;
       next.allocations = this.allocations;
+      next.outputLimits = this.outputLimits;
       next.allocationRevision = this.allocationRevision;
       next.allocationClock = this.allocationClock;
       next.shows = new Map(this.shows);
@@ -134,6 +140,7 @@ export class Catalog {
     }
     this.host = next.host;
     this.entries = next.entries;
+    this.outputLimits = next.outputLimits;
     if (!sameHost || next.allocationRevision >= this.allocationRevision) {
       this.allocations = next.allocations;
       this.allocationRevision = next.allocationRevision;
@@ -198,7 +205,7 @@ export class Catalog {
 
   models(): Model<'openai-completions'>[] {
     return this.modelEntries().flatMap(entry => {
-      const model = modelFrom(entry, this.host, this.findAllocation(entry), this.provider);
+      const model = modelFrom(entry, this.host, this.findAllocation(entry), this.provider, this.outputLimits.get(entry.tag.name));
       if (!model) return [];
       return [{...model, id: this.directCloud ? cloudModelId(model.id) : model.id,
         name: !this.directCloud && isCloud(entry) ? model.name.replace('Cloud', 'Cloud via server') : model.name}];
@@ -255,16 +262,33 @@ export class Catalog {
     this.allocationRevision = snapshot.revision;
   }
 
+  private async readOutputLimits(signal?: AbortSignal): Promise<Map<string, number>> {
+    try {
+      const {recommendations = []} = await this.json<{recommendations?: Recommendation[]}>('/api/experimental/model-recommendations', undefined, signal);
+      return new Map(recommendations.flatMap(item => typeof item?.model === 'string'
+        && Number.isSafeInteger(item.max_output_tokens) && Number(item.max_output_tokens) > 0
+        ? [[item.model, Number(item.max_output_tokens)] as const] : []));
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      // Older servers and unlisted models have no published output ceiling.
+      return new Map();
+    }
+  }
+
   async refresh(host = this.host, signal?: AbortSignal): Promise<void> {
     const target = serverURL(host);
     if (target !== this.host) {
       this.host = target; this.entries = []; this.allocations = []; this.shows.clear(); this.unavailable = [];
+      this.outputLimits = new Map();
       this.cloudCatalog = undefined;
       this.allocationRevision = 0; this.allocationClock = {value: 0};
       this.preparationErrors.clear();
     }
     const tags = await this.json<{models?: Tag[]}>('/api/tags', undefined, signal);
-    const allocationSnapshot = this.directCloud ? undefined : await this.readAllocations(signal);
+    const [allocationSnapshot, outputLimits] = await Promise.all([
+      this.directCloud ? undefined : this.readAllocations(signal),
+      this.directCloud ? new Map<string, number>() : this.readOutputLimits(signal),
+    ]);
     const pending = [...(tags.models ?? [])];
     const entries: Entry[] = [];
     const unavailable: SkippedModel[] = [];
@@ -295,6 +319,7 @@ export class Catalog {
     }));
     if (signal?.aborted) throw signal.reason;
     this.entries = entries.sort((a, b) => a.tag.name.localeCompare(b.tag.name));
+    this.outputLimits = outputLimits;
     if (allocationSnapshot) this.applyAllocations(allocationSnapshot);
     this.unavailable = unavailable;
     this.discoveryError = undefined;

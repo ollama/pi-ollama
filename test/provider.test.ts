@@ -3,13 +3,81 @@ import test from 'node:test';
 import {mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import type {ExtensionAPI} from '@earendil-works/pi-coding-agent';
+import {ModelRuntime, type ExtensionAPI} from '@earendil-works/pi-coding-agent';
 import type {Provider} from '@earendil-works/pi-ai';
-import {normalizeContext} from '@earendil-works/pi-ai';
+import {InMemoryCredentialStore, InMemoryModelsStore, normalizeContext} from '@earendil-works/pi-ai';
 import ollama from '../index.ts';
 import {Catalog} from '../src/catalog.ts';
 import {explainError, UnsupportedImagesError} from '../src/errors.ts';
 import {ollamaProvider} from '../src/provider.ts';
+
+test('wire output budgets default to 64K and respect model limits, context room, and models.json overrides', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'pi-output-budget-'));
+  t.after(() => rm(root, {recursive: true, force: true}));
+  const id = 'fixture:cloud';
+  let limit: number | undefined;
+  const catalog = new Catalog('http://server.example.test', async input => {
+    const path = new URL(String(input)).pathname;
+    if (path === '/api/tags') return Response.json({models: [{name: id, remote_model: 'fixture'}]});
+    if (path === '/api/show') return Response.json({capabilities: ['completion'], model_info: {'fixture.context_length': 262144}});
+    if (path === '/api/ps') return Response.json({models: []});
+    if (path === '/api/experimental/model-recommendations') return Response.json({recommendations: [{model: id, max_output_tokens: limit}]});
+    throw new Error('Unexpected metadata endpoint');
+  });
+  const payloads: {max_tokens?: number; max_completion_tokens?: number}[] = [];
+  t.mock.method(globalThis, 'fetch', async (input: string | URL | Request, init?: RequestInit) => {
+    const request = new Request(input, init);
+    assert.equal(request.url, 'http://server.example.test/v1/chat/completions');
+    payloads.push(await request.json());
+    const chunk = {id: 'fixture', object: 'chat.completion.chunk', created: 0, model: id,
+      choices: [{index: 0, delta: {content: 'READY'}, finish_reason: null}]};
+    const end = {...chunk, choices: [{index: 0, delta: {}, finish_reason: 'stop'}]};
+    return new Response('data: ' + JSON.stringify(chunk) + '\n\ndata: ' + JSON.stringify(end) + '\n\ndata: [DONE]\n\n',
+      {headers: {'Content-Type': 'text/event-stream'}});
+  });
+  const provider = ollamaProvider(catalog, new Catalog('https://ollama.com', globalThis.fetch, true), () => false);
+  const short = normalizeContext({messages: [{role: 'user', content: 'Reply READY.', timestamp: 0}]});
+  const long = normalizeContext({messages: [{role: 'user', content: 'x'.repeat(200000), timestamp: 0}]});
+  await catalog.refresh();
+  const defaultModel = catalog.models()[0];
+  assert.equal(defaultModel.maxTokens, 65536);
+  assert.equal((await provider.streamSimple(defaultModel, short).result()).stopReason, 'stop');
+  assert.equal(payloads.at(-1)!.max_tokens, 65536);
+  await provider.streamSimple({...defaultModel, contextWindow: 65536}, long).result();
+  assert.ok(payloads.at(-1)!.max_tokens! > 0 && payloads.at(-1)!.max_tokens! < 65536);
+  await provider.streamSimple(defaultModel, short, {maxTokens: 128}).result();
+  assert.equal(payloads.at(-1)!.max_tokens, 128);
+
+  limit = 1048576;
+  await catalog.refresh();
+  await provider.streamSimple(catalog.models()[0], short).result();
+  assert.equal(payloads.at(-1)!.max_tokens, 65536, 'A larger published output limit must retain the default budget');
+
+  limit = 16384;
+  await catalog.refresh();
+  const known = catalog.models()[0];
+  await provider.streamSimple(known, short).result();
+  assert.equal(payloads.at(-1)!.max_tokens, 16384);
+  await provider.streamSimple({...known, contextWindow: 65536}, long).result();
+  assert.ok(payloads.at(-1)!.max_tokens! < 16384, 'Pi must budget input even with a known output limit');
+
+  const modelsPath = join(root, 'models.json');
+  for (const override of [{contextWindow: 32768, maxTokens: 1024}, {contextWindow: 262144, maxTokens: 131072}]) {
+    const config = JSON.stringify({providers: {ollama: {modelOverrides: {[id]: override}}}});
+    await writeFile(modelsPath, config);
+    const runtime = await ModelRuntime.create({modelsPath, credentials: new InMemoryCredentialStore(),
+      modelsStore: new InMemoryModelsStore(), refreshOnCreate: false});
+    runtime.registerNativeProvider(provider);
+    await runtime.refresh({providers: ['ollama'], allowNetwork: false});
+    const overridden = runtime.getModel('ollama', id)!;
+    assert.equal(overridden.contextWindow, override.contextWindow);
+    assert.equal(overridden.maxTokens, override.maxTokens);
+    await runtime.streamSimple(overridden, short).result();
+    assert.equal(payloads.at(-1)!.max_tokens, override.maxTokens);
+    assert.equal(await readFile(modelsPath, 'utf8'), config);
+  }
+  assert.ok(payloads.every(payload => payload.max_completion_tokens === undefined));
+});
 
 test('both provider entry points reject a newly submitted image even after Pi filters the transcript', async () => {
   const catalog = new Catalog('http://localhost:11434', async input => {
