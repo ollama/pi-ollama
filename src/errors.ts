@@ -1,5 +1,5 @@
 const serverConnectionHint = 'Start Ollama and check OLLAMA_HOST or the configured server address, then try again.';
-const cloudConnectionHint = 'Open /model. Choose a model that starts with cloud/ to use Ollama without this server.';
+const cloudConnectionHint = 'Open /model. Choose a model that starts with cloud/ to connect directly to Ollama Cloud.';
 
 export function missingLocalModelMessage(id: string): string {
   const argument = /^[a-z0-9_./:-]+$/i.test(id) ? id : `'${id.replaceAll("'", "'\\''")}'`;

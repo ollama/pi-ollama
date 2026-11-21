@@ -110,7 +110,7 @@ test('a disconnected server suggests a Cloud model only when an API key is confi
   await ollama(pi);
 
   const summary = `Cannot connect to Ollama at ${host}.`;
-  const cloudHint = `${summary}\nOpen /model. Choose a model that starts with cloud/ to use Ollama without this server.`;
+  const cloudHint = `${summary}\nOpen /model. Choose a model that starts with cloud/ to connect directly to Ollama Cloud.`;
   await handlers.get('session_start')!({reason: 'startup'}, ctx);
   assert.equal(notices.pop(), `${summary}\nStart Ollama and check OLLAMA_HOST or the configured server address, then try again.`);
 
