@@ -71,7 +71,9 @@ export function ollamaProvider(server: Catalog, cloud: Catalog, hasSubmittedImag
     filterModels(models, credential) {
       const key = credential?.type === 'api_key' ? credential.key : undefined;
       const configured = !!((key && key !== 'ollama') || process.env.OLLAMA_API_KEY);
-      return models.filter(model => configured || !model.id.startsWith(CLOUD_PREFIX));
+      // Keep cached model metadata for existing sessions, but don't offer an unreachable server in the picker.
+      const unavailableEndpoint = server.discoveryError instanceof OllamaConnectionError ? `${server.host}/v1` : undefined;
+      return models.filter(model => model.id.startsWith(CLOUD_PREFIX) ? configured : model.baseUrl !== unavailableEndpoint);
     },
     async refreshModels(context: RefreshModelsContext) {
       if (!context.allowNetwork || context.signal.aborted) return;
@@ -86,8 +88,11 @@ export function ollamaProvider(server: Catalog, cloud: Catalog, hasSubmittedImag
           await context.publish({update: () => { source.adopt(next); }});
         } catch (error) {
           if (context.signal.aborted) throw error;
+          if (!source.directCloud && error instanceof OllamaConnectionError) {
+            await context.publish({update: () => { source.discoveryError = error; }});
+            return;
+          }
           source.discoveryError = error instanceof Error ? error : new Error(String(error));
-          if (!source.directCloud && error instanceof OllamaConnectionError) return;
           const message = source.discoveryError.message;
           throw new Error(source.directCloud ? explainCloudError(message) : explainError(message, source.host), {cause: error});
         }

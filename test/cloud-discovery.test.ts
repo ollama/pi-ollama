@@ -15,6 +15,7 @@ test('Cloud discovery works with server sign-in, a saved key, or an environment 
     const originalFetch = globalThis.fetch;
     const calls: {host: string; path: string; method: string}[] = [];
     const cloudNames = ['new-cloud', 'tagged:20b', 'installed'];
+    let serverRunning = connection === 'server' || connection === 'key-and-server';
     let signedIn = true;
     let installed = [{name: 'local:latest'}, {name: 'installed:cloud', remote_model: 'installed'}];
     let provider!: Provider<'openai-completions'>;
@@ -36,7 +37,7 @@ test('Cloud discovery works with server sign-in, a saved key, or an environment 
       calls.push({host: url.origin, path: url.pathname, method: request.method});
       if (url.origin === 'http://server.example.test') {
         assert.equal(request.headers.get('Authorization'), null, 'Cloud keys must not be sent to server discovery');
-        if (connection !== 'server' && connection !== 'key-and-server') throw new TypeError('Server is not running');
+        if (!serverRunning) throw new TypeError('Server is not running');
         if (url.pathname === '/api/me') {
           assert.equal(request.method, 'POST');
           return Response.json(signedIn ? {name: 'fixture-account'} : {error: 'Unauthorized'}, {status: signedIn ? 200 : 401});
@@ -72,6 +73,15 @@ test('Cloud discovery works with server sign-in, a saved key, or an environment 
       assert.deepEqual(discovered.input, ['text', 'image']);
       assert.equal(discovered.contextWindow, 131072);
       assert.equal(discovered.thinkingLevelMap?.high, 'high');
+      if (connection === 'key-and-server') {
+        serverRunning = false;
+        await runtime.refresh({providers: ['ollama'], allowNetwork: true});
+        assert.deepEqual(models().map(model => model.id).sort(), ['cloud/installed', 'cloud/new-cloud', 'cloud/tagged:20b', 'manual:latest']);
+        assert.ok(runtime.getModel('ollama', 'local:latest'), 'The saved model remains known while unavailable');
+        serverRunning = true;
+        await runtime.refresh({providers: ['ollama'], allowNetwork: true});
+        assert.deepEqual(models().map(model => model.id).sort(), expected);
+      }
       if (connection === 'server') {
         assert.equal(models().filter(model => model.id === 'installed:cloud').length, 1, 'Installed aliases are not duplicated');
         process.env.OLLAMA_API_KEY = 'fixture-cloud-key';
