@@ -1,3 +1,6 @@
+const serverConnectionHint = 'Start Ollama and check OLLAMA_HOST or the configured server address, then try again.';
+const cloudConnectionHint = 'Open /model. Choose a model that starts with cloud/ to use Ollama without this server.';
+
 export function missingLocalModelMessage(id: string): string {
   const argument = /^[a-z0-9_./:-]+$/i.test(id) ? id : `'${id.replaceAll("'", "'\\''")}'`;
   return `Model "${id}" isn’t installed on this Ollama server.\n\nChoose an installed model with /model, or download it:\n  ollama pull ${argument}\n\nAfter downloading, run /reload in Pi.`;
@@ -12,7 +15,7 @@ export class MissingModelError extends Error {
 
 export class OllamaConnectionError extends Error {
   constructor(host: string, options?: ErrorOptions) {
-    super(`Cannot connect to Ollama at ${host}.\nStart Ollama and check OLLAMA_HOST or the configured server address, then try again.`, options);
+    super(`Cannot connect to Ollama at ${host}.\n${serverConnectionHint}`, options);
   }
 }
 
@@ -22,7 +25,10 @@ export class UnsupportedImagesError extends Error {
   }
 }
 
-export function explainError(message: string, host: string, localModel?: string): string {
+export function explainError(message: string, host: string, localModel?: string, options?: {suggestCloudModel?: boolean}): string {
+  if (options?.suggestCloudModel && message.startsWith('Cannot connect to Ollama at ')) {
+    return message.replace(serverConnectionHint, cloudConnectionHint);
+  }
   if (/^(Model ".*" (?:isn’t installed on this Ollama server|cannot read images)\.|Ollama rejected authentication\.|Ollama denied access\.|Ollama reached a usage or rate limit |Ollama is temporarily unavailable |The Ollama model is unavailable on |Cannot connect to Ollama at )/.test(message)) return message;
   if (/\b401\b|unauthorized/i.test(message)) {
     return `Ollama rejected authentication. For Cloud through this server, run ollama signin on the Ollama server, or use /login ollama in Pi for direct Cloud access.\nDetails: ${message}`;
@@ -41,7 +47,8 @@ export function explainError(message: string, host: string, localModel?: string)
     return `Ollama is temporarily unavailable (HTTP 503). Try again shortly. If this continues, check the Ollama server or proxy.\nDetails: ${message}`;
   }
   if (/ECONNREFUSED|connection error|fetch failed|cannot reach|connect ETIMEDOUT/i.test(message)) {
-    return `Cannot connect to Ollama at ${host}. Start Ollama and check OLLAMA_HOST or the configured server address.\nDetails: ${message}`;
+    const hint = options?.suggestCloudModel ? cloudConnectionHint : serverConnectionHint;
+    return `Cannot connect to Ollama at ${host}.\n${hint}\nDetails: ${message}`;
   }
   // Leave other diagnostics, including overflow signals, to Pi's native recovery.
   return message;

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {mkdtemp, rm} from 'node:fs/promises';
+import {mkdtemp, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'node:test';
@@ -75,5 +75,58 @@ test('a prompt waits for an in-progress model load and uses its verified context
     if (previousHost === undefined) delete process.env.OLLAMA_HOST;
     else process.env.OLLAMA_HOST = previousHost;
     await rm(agentDir, {recursive: true, force: true});
+  }
+});
+
+test('a disconnected server suggests a Cloud model only when an API key is configured', {timeout: 10000}, async t => {
+  const agentDir = await mkdtemp(join(tmpdir(), 'pi-connection-hint-'));
+  const previousEnv = {...process.env};
+  t.after(async () => {
+    for (const name of ['PI_CODING_AGENT_DIR', 'OLLAMA_HOST', 'OLLAMA_API_KEY', 'OLLAMA_LAUNCH_PI']) {
+      if (previousEnv[name] === undefined) delete process.env[name];
+      else process.env[name] = previousEnv[name];
+    }
+    await rm(agentDir, {recursive: true, force: true, maxRetries: 3});
+  });
+  const host = 'http://stopped.example.test:11434';
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  process.env.OLLAMA_HOST = host;
+  delete process.env.OLLAMA_API_KEY;
+  delete process.env.OLLAMA_LAUNCH_PI;
+  t.mock.method(globalThis, 'fetch', async () => { throw new TypeError('fetch failed'); });
+
+  const model = {provider: 'ollama', id: 'fixture:latest', baseUrl: `${host}/v1`};
+  const notices: string[] = [];
+  const ctx = {
+    model, mode: 'tui', hasUI: true, scopedModels: [],
+    ui: {setStatus() {}, notify(message: string) { notices.push(message); }},
+  } as unknown as ExtensionContext;
+  const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => Promise<unknown>>();
+  const pi = {
+    registerProvider() {}, registerTool() {}, registerCommand() {},
+    getSettings: () => ({defaultProvider: model.provider, defaultModel: model.id}),
+    on(name: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<unknown>) { handlers.set(name, handler); },
+  } as unknown as ExtensionAPI;
+  await ollama(pi);
+
+  const summary = `Cannot connect to Ollama at ${host}.`;
+  const cloudHint = `${summary}\nOpen /model. Choose a model that starts with cloud/ to use Ollama without this server.`;
+  await handlers.get('session_start')!({reason: 'startup'}, ctx);
+  assert.equal(notices.pop(), `${summary}\nStart Ollama and check OLLAMA_HOST or the configured server address, then try again.`);
+
+  // Simulate /login saving a credential after Pi has already started.
+  await writeFile(join(agentDir, 'auth.json'), JSON.stringify({ollama: {type: 'api_key', key: 'fixture-cloud-key'}}), {mode: 0o600});
+  await handlers.get('model_select')!({source: 'set', model}, ctx);
+  assert.equal(notices.pop(), cloudHint);
+  await handlers.get('session_start')!({reason: 'startup'}, ctx);
+  assert.equal(notices.pop(), cloudHint);
+
+  for (const [id, expected] of [
+    [model.id, cloudHint],
+    ['cloud/fixture', 'Cannot reach Ollama Cloud. Check your connection and try again.'],
+  ]) {
+    const message = {role: 'assistant', provider: model.provider, model: id, stopReason: 'error', errorMessage: 'fetch failed'};
+    assert.deepEqual(await handlers.get('message_end')!({message}, ctx),
+      {message: {...message, errorMessage: `${expected}\nDetails: fetch failed`}});
   }
 });

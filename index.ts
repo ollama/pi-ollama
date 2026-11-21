@@ -88,6 +88,9 @@ export default async function ollama(pi: ExtensionAPI) {
     } catch (error) {
       // The request guard retains this expected failure. Let it produce Pi's
       // normal request error instead of also reporting an extension stack.
+      if (error instanceof OllamaConnectionError && ctx.mode === 'tui' && !source.directCloud && hasCloudKey()) {
+        return new Error(explainError(error.message, source.host, undefined, {suggestCloudModel: true}), {cause: error});
+      }
       if (error instanceof MissingModelError || error instanceof OllamaConnectionError) return error;
       throw error;
     } finally {
@@ -210,14 +213,15 @@ export default async function ollama(pi: ExtensionAPI) {
     const last = [...event.messages].reverse().find(message => message.role === 'assistant');
     if (!ctx.hasUI && last?.role === 'assistant' && last.provider === PROVIDER && last.stopReason === 'error') process.exitCode = 1;
   });
-  pi.on('message_end', event => {
+  pi.on('message_end', (event, ctx) => {
     const message = event.message;
     if (message.role !== 'assistant' || ![PROVIDER, CLOUD_PROVIDER].includes(message.provider) || message.stopReason !== 'error') return;
     const original = message.errorMessage ?? 'Unknown Ollama request error';
     const source = message.model.startsWith(CLOUD_PREFIX) || message.provider === CLOUD_PROVIDER ? cloud : catalog;
     const entry = source.entry(message.model);
     const errorMessage = source.directCloud ? explainCloudError(original)
-      : explainError(original, source.host, entry && !isCloud(entry) ? message.model : undefined);
+      : explainError(original, source.host, entry && !isCloud(entry) ? message.model : undefined,
+        {suggestCloudModel: ctx.mode === 'tui' && hasCloudKey()});
     if (errorMessage !== original) return {message: {...message, errorMessage}};
   });
 }
