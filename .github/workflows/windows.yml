@@ -2,7 +2,7 @@ name: Windows
 
 on:
   push:
-    branches: [main, codex/windows-plugin-tests, codex/remember-last-model-integration]
+    branches: [main, codex/windows-plugin-tests, codex/remember-last-model-integration, codex/pi-web-coexistence-windows]
   pull_request:
 
 permissions:
@@ -14,6 +14,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -21,3 +23,13 @@ jobs:
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: npm run typecheck
       - run: npm test
+      - name: Replay the Pi upgrade with both web packages
+        if: github.ref_name == 'codex/pi-web-coexistence-windows'
+        env:
+          PI_UPGRADE_RESULT: ${{ runner.temp }}/pi-web-upgrade.json
+        run: node .github/tests/pi-web-upgrade.mjs
+      - uses: actions/upload-artifact@v4
+        if: always() && github.ref_name == 'codex/pi-web-coexistence-windows'
+        with:
+          name: pi-web-upgrade-windows
+          path: ${{ runner.temp }}/pi-web-upgrade.json
