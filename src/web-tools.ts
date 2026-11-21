@@ -1,10 +1,13 @@
-import {defineTool, parseArgs, readStoredCredential, type ExtensionAPI} from '@earendil-works/pi-coding-agent';
+import {readStoredCredential, type ExtensionAPI} from '@earendil-works/pi-coding-agent';
 import {Type, type TSchema} from 'typebox';
 import {Value} from 'typebox/value';
 import {resolveCloudKey} from './auth.ts';
 import {CLOUD_HOST, PROVIDER, type Fetch} from './catalog.ts';
 
-const webTools = ['web_search', 'web_fetch'] as const;
+// Legacy releases use web_* or ollama_web_*. Pi checks IDs even for inactive tools.
+const searchTool = 'ollama_cloud_web_search';
+const fetchTool = 'ollama_cloud_web_fetch';
+const webTools = [searchTool, fetchTool] as const;
 const signIn = 'Run /login ollama or set OLLAMA_API_KEY.';
 const searchResponse = Type.Object({results: Type.Array(Type.Object({
   title: Type.String(),
@@ -18,7 +21,7 @@ const fetchResponse = Type.Object({
 });
 
 export function registerWebTools(pi: ExtensionAPI, request: Fetch = globalThis.fetch): void {
-  async function call<T extends TSchema>(tool: typeof webTools[number], body: object, schema: T, signal?: AbortSignal) {
+  async function call<T extends TSchema>(endpoint: 'web_search' | 'web_fetch', body: object, schema: T, signal?: AbortSignal) {
     // Model-specific configuration can contain a key for a different server.
     // Read only the Pi login credential for Ollama and the Ollama Cloud environment key.
     const stored = readStoredCredential(PROVIDER);
@@ -32,7 +35,7 @@ export function registerWebTools(pi: ExtensionAPI, request: Fetch = globalThis.f
       signal?.throwIfAborted();
       if (deadline.aborted) throw new Error('The Ollama web request timed out. Try again.');
     }
-    const response = await request(`${CLOUD_HOST}/api/${tool}`, {
+    const response = await request(`${CLOUD_HOST}/api/${endpoint}`, {
       method: 'POST',
       headers: {'Content-Type': 'application/json', Authorization: `Bearer ${key}`},
       body: JSON.stringify(body),
@@ -50,8 +53,8 @@ export function registerWebTools(pi: ExtensionAPI, request: Fetch = globalThis.f
     return data;
   }
 
-  const searchTool = defineTool({
-    name: 'web_search',
+  pi.registerTool({
+    name: searchTool,
     label: 'Web Search',
     description: 'Search the public web through Ollama and return titles, URLs, and snippets.',
     parameters: Type.Object({
@@ -66,8 +69,8 @@ export function registerWebTools(pi: ExtensionAPI, request: Fetch = globalThis.f
     },
   });
 
-  const fetchTool = defineTool({
-    name: 'web_fetch',
+  pi.registerTool({
+    name: fetchTool,
     label: 'Web Fetch',
     description: 'Fetch the text and links from a public web page through Ollama.',
     parameters: Type.Object({url: Type.String({description: 'The public page URL', minLength: 1})}),
@@ -81,41 +84,8 @@ export function registerWebTools(pi: ExtensionAPI, request: Fetch = globalThis.f
     },
   });
 
-  const bundledNames: string[] = [];
-  pi.on('session_start', (_event, ctx) => {
-    if (bundledNames.length) return;
-    // Pi rejects duplicate tool names during extension loading. Once the
-    // session starts, we can see which names other extensions already use.
-    const registered = new Set(pi.getAllTools().map(tool => tool.name));
-    for (const tool of [searchTool, fetchTool]) {
-      const collides = registered.has(tool.name);
-      const name = collides ? `ollama_${tool.name}` : tool.name;
-      if (registered.has(name)) continue;
-      pi.registerTool({
-        ...tool, name,
-        // While our tool is active, give the model just one tool for this
-        // operation. Pi retains the old tool's active state for /web off.
-        prepareLoadout: collides ? () => ({hiddenDeclarations: [tool.name]}) : undefined,
-      });
-      bundledNames.push(name);
-    }
-
-    // Pi applies defaultTools and additive --tools flags before these tools
-    // exist. Reapply those selections for the bundled tools when needed.
-    const args = parseArgs(process.argv.slice(2));
-    const hasSavedLoadout = ctx.sessionManager?.getBranch().some(entry => entry.type === 'message' && entry.message.role === 'system');
-    const configured = args.noTools || args.noBuiltinTools || hasSavedLoadout ? undefined : pi.getSettings().defaultTools;
-    const defaults = Array.isArray(configured) ? configured : [];
-    const selections = [...defaults, ...(args.tools ?? [])].reverse();
-    const selected = bundledNames.filter(name => {
-      const modifier = selections.find(entry => entry === `+${name}` || entry === `-${name}`);
-      return modifier === undefined ? defaults.includes(name) : modifier === `+${name}`;
-    });
-    if (selected.length) pi.setActiveTools([...new Set([...pi.getActiveTools(), ...selected])]);
-  });
-
   pi.registerCommand('web', {
-    description: 'Turn bundled Ollama web search and fetch on or off for this session',
+    description: 'Turn Ollama web search and fetch on or off for this session',
     async handler(args, ctx) {
       const mode = args.trim();
       if (mode !== 'on' && mode !== 'off') {
@@ -125,12 +95,12 @@ export function registerWebTools(pi: ExtensionAPI, request: Fetch = globalThis.f
       const active = new Set(pi.getActiveTools());
       if (mode === 'on') {
         const available = new Set(pi.getAllTools().map(tool => tool.name));
-        if (bundledNames.length !== webTools.length || !bundledNames.every(name => available.has(name))) {
+        if (!webTools.every(name => available.has(name))) {
           ctx.ui.notify('Pi’s tool settings exclude Ollama web tools.', 'warning');
           return;
         }
       }
-      for (const name of bundledNames) {
+      for (const name of webTools) {
         if (mode === 'on') active.add(name);
         else active.delete(name);
       }

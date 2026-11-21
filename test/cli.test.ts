@@ -185,14 +185,14 @@ export default function(pi) {
       assert.equal(result.code, 0, result.output);
       assert.deepEqual(requests.slice(before).map(declaredWebTools), [
         ['web_fetch', 'web_search'],
-        ['ollama_web_fetch', 'ollama_web_search'],
+        ['ollama_cloud_web_fetch', 'ollama_cloud_web_search', 'web_fetch', 'web_search'],
         ['web_fetch', 'web_search'],
       ]);
 
-      const headless = await run([...args, '--tools', '+web_search,+web_fetch', '-p', 'Reply READY.']);
+      const headless = await run([...args, '--tools', '+ollama_cloud_web_search,+ollama_cloud_web_fetch', '-p', 'Reply READY.']);
       assert.equal(headless.code, 0, headless.output);
       assert.equal(requests.length, before + 4);
-      assert.deepEqual(declaredWebTools(requests.at(-1)!), ['web_fetch', 'web_search']);
+      assert.deepEqual(declaredWebTools(requests.at(-1)!), ['ollama_cloud_web_fetch', 'ollama_cloud_web_search']);
     });
   } finally {
     server.closeAllConnections();
