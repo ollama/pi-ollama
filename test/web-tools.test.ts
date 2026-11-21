@@ -3,8 +3,36 @@ import {mkdtemp, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'node:test';
-import type {ExtensionAPI, ExtensionToolContext, ToolDefinition} from '@earendil-works/pi-coding-agent';
+import type {ExtensionAPI, ExtensionCommandContext, ExtensionToolContext, ToolDefinition} from '@earendil-works/pi-coding-agent';
 import {registerWebTools} from '../src/web-tools.ts';
+
+test('the bundled web toggle leaves the installed legacy tools active', async () => {
+  const legacy = ['web_search', 'web_fetch', 'ollama_web_search', 'ollama_web_fetch'];
+  const bundled = ['ollama_cloud_web_search', 'ollama_cloud_web_fetch'];
+  const available = new Set(legacy);
+  let active = [...legacy];
+  let command: Parameters<ExtensionAPI['registerCommand']>[1] | undefined;
+  registerWebTools({
+    registerTool(tool: ToolDefinition) {
+      assert.ok(!available.has(tool.name), `Tool ID already registered: ${tool.name}`);
+      available.add(tool.name);
+      if (tool.defaultActive !== false) active.push(tool.name);
+    },
+    registerCommand(name: string, handler: Parameters<ExtensionAPI['registerCommand']>[1]) {
+      if (name === 'web') command = handler;
+    },
+    getAllTools: () => [...available].map(name => ({name})),
+    getActiveTools: () => active,
+    setActiveTools(names: string[]) { active = names; },
+  } as unknown as ExtensionAPI);
+  const ctx = {ui: {notify() {}}} as unknown as ExtensionCommandContext;
+  assert.deepEqual(active, legacy);
+  assert.ok(command);
+  await command.handler('on', ctx);
+  assert.deepEqual(active, [...legacy, ...bundled]);
+  await command.handler('off', ctx);
+  assert.deepEqual(active, legacy);
+});
 
 test('web tools keep Ollama Cloud credentials on the fixed web endpoints', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'pi-web-auth-'));
@@ -40,8 +68,8 @@ test('web tools keep Ollama Cloud credentials on the fixed web endpoints', async
     }
     return Response.json({title: 'Example Domain', content: 'A page', links: null});
   });
-  const search = () => tools.get('web_search')!.execute('search', {query: 'Example Domain'}, undefined, undefined, {} as ExtensionToolContext);
-  const fetch = () => tools.get('web_fetch')!.execute('fetch', {url: 'https://example.com/'}, undefined, undefined, {} as ExtensionToolContext);
+  const search = () => tools.get('ollama_cloud_web_search')!.execute('search', {query: 'Example Domain'}, undefined, undefined, {} as ExtensionToolContext);
+  const fetch = () => tools.get('ollama_cloud_web_fetch')!.execute('fetch', {url: 'https://example.com/'}, undefined, undefined, {} as ExtensionToolContext);
 
   assert.deepEqual((await search()).details, {
     results: [{title: 'Example', url: 'https://example.com/', content: 'A result'}],

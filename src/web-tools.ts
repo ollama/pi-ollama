@@ -4,7 +4,10 @@ import {Value} from 'typebox/value';
 import {resolveCloudKey} from './auth.ts';
 import {CLOUD_HOST, PROVIDER, type Fetch} from './catalog.ts';
 
-const webTools = ['web_search', 'web_fetch'] as const;
+// Legacy releases use web_* or ollama_web_*. Pi checks IDs even for inactive tools.
+const searchTool = 'ollama_cloud_web_search';
+const fetchTool = 'ollama_cloud_web_fetch';
+const webTools = [searchTool, fetchTool] as const;
 const signIn = 'Run /login ollama or set OLLAMA_API_KEY.';
 const searchResponse = Type.Object({results: Type.Array(Type.Object({
   title: Type.String(),
@@ -18,7 +21,7 @@ const fetchResponse = Type.Object({
 });
 
 export function registerWebTools(pi: ExtensionAPI, request: Fetch = globalThis.fetch): void {
-  async function call<T extends TSchema>(tool: typeof webTools[number], body: object, schema: T, signal?: AbortSignal) {
+  async function call<T extends TSchema>(endpoint: 'web_search' | 'web_fetch', body: object, schema: T, signal?: AbortSignal) {
     // Model-specific configuration can contain a key for a different server.
     // Read only the Pi login credential for Ollama and the Ollama Cloud environment key.
     const stored = readStoredCredential(PROVIDER);
@@ -32,7 +35,7 @@ export function registerWebTools(pi: ExtensionAPI, request: Fetch = globalThis.f
       signal?.throwIfAborted();
       if (deadline.aborted) throw new Error('The Ollama web request timed out. Try again.');
     }
-    const response = await request(`${CLOUD_HOST}/api/${tool}`, {
+    const response = await request(`${CLOUD_HOST}/api/${endpoint}`, {
       method: 'POST',
       headers: {'Content-Type': 'application/json', Authorization: `Bearer ${key}`},
       body: JSON.stringify(body),
@@ -51,7 +54,7 @@ export function registerWebTools(pi: ExtensionAPI, request: Fetch = globalThis.f
   }
 
   pi.registerTool({
-    name: 'web_search',
+    name: searchTool,
     label: 'Web Search',
     description: 'Search the public web through Ollama and return titles, URLs, and snippets.',
     parameters: Type.Object({
@@ -67,7 +70,7 @@ export function registerWebTools(pi: ExtensionAPI, request: Fetch = globalThis.f
   });
 
   pi.registerTool({
-    name: 'web_fetch',
+    name: fetchTool,
     label: 'Web Fetch',
     description: 'Fetch the text and links from a public web page through Ollama.',
     parameters: Type.Object({url: Type.String({description: 'The public page URL', minLength: 1})}),
