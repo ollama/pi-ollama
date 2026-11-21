@@ -12,8 +12,6 @@ pi install https://github.com/ollama/pi-ollama
 
 Switch models with `/model` to set the default for new Pi sessions.
 
-If you already have `@ollama/pi-web-search`, disable it in `pi config` before opening Pi.
-
 ## Local
 
 Start [Ollama](https://ollama.com/download), then:

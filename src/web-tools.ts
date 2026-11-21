@@ -1,4 +1,4 @@
-import {readStoredCredential, type ExtensionAPI} from '@earendil-works/pi-coding-agent';
+import {defineTool, parseArgs, readStoredCredential, type ExtensionAPI} from '@earendil-works/pi-coding-agent';
 import {Type, type TSchema} from 'typebox';
 import {Value} from 'typebox/value';
 import {resolveCloudKey} from './auth.ts';
@@ -50,7 +50,7 @@ export function registerWebTools(pi: ExtensionAPI, request: Fetch = globalThis.f
     return data;
   }
 
-  pi.registerTool({
+  const searchTool = defineTool({
     name: 'web_search',
     label: 'Web Search',
     description: 'Search the public web through Ollama and return titles, URLs, and snippets.',
@@ -66,7 +66,7 @@ export function registerWebTools(pi: ExtensionAPI, request: Fetch = globalThis.f
     },
   });
 
-  pi.registerTool({
+  const fetchTool = defineTool({
     name: 'web_fetch',
     label: 'Web Fetch',
     description: 'Fetch the text and links from a public web page through Ollama.',
@@ -81,8 +81,41 @@ export function registerWebTools(pi: ExtensionAPI, request: Fetch = globalThis.f
     },
   });
 
+  const bundledNames: string[] = [];
+  pi.on('session_start', (_event, ctx) => {
+    if (bundledNames.length) return;
+    // Pi rejects duplicate tool names during extension loading. Once the
+    // session starts, we can see which names other extensions already use.
+    const registered = new Set(pi.getAllTools().map(tool => tool.name));
+    for (const tool of [searchTool, fetchTool]) {
+      const collides = registered.has(tool.name);
+      const name = collides ? `ollama_${tool.name}` : tool.name;
+      if (registered.has(name)) continue;
+      pi.registerTool({
+        ...tool, name,
+        // While our tool is active, give the model just one tool for this
+        // operation. Pi retains the old tool's active state for /web off.
+        prepareLoadout: collides ? () => ({hiddenDeclarations: [tool.name]}) : undefined,
+      });
+      bundledNames.push(name);
+    }
+
+    // Pi applies defaultTools and additive --tools flags before these tools
+    // exist. Reapply those selections for the bundled tools when needed.
+    const args = parseArgs(process.argv.slice(2));
+    const hasSavedLoadout = ctx.sessionManager?.getBranch().some(entry => entry.type === 'message' && entry.message.role === 'system');
+    const configured = args.noTools || args.noBuiltinTools || hasSavedLoadout ? undefined : pi.getSettings().defaultTools;
+    const defaults = Array.isArray(configured) ? configured : [];
+    const selections = [...defaults, ...(args.tools ?? [])].reverse();
+    const selected = bundledNames.filter(name => {
+      const modifier = selections.find(entry => entry === `+${name}` || entry === `-${name}`);
+      return modifier === undefined ? defaults.includes(name) : modifier === `+${name}`;
+    });
+    if (selected.length) pi.setActiveTools([...new Set([...pi.getActiveTools(), ...selected])]);
+  });
+
   pi.registerCommand('web', {
-    description: 'Turn Ollama web search and fetch on or off for this session',
+    description: 'Turn bundled Ollama web search and fetch on or off for this session',
     async handler(args, ctx) {
       const mode = args.trim();
       if (mode !== 'on' && mode !== 'off') {
@@ -92,12 +125,12 @@ export function registerWebTools(pi: ExtensionAPI, request: Fetch = globalThis.f
       const active = new Set(pi.getActiveTools());
       if (mode === 'on') {
         const available = new Set(pi.getAllTools().map(tool => tool.name));
-        if (!webTools.every(name => available.has(name))) {
+        if (bundledNames.length !== webTools.length || !bundledNames.every(name => available.has(name))) {
           ctx.ui.notify('Pi’s tool settings exclude Ollama web tools.', 'warning');
           return;
         }
       }
-      for (const name of webTools) {
+      for (const name of bundledNames) {
         if (mode === 'on') active.add(name);
         else active.delete(name);
       }

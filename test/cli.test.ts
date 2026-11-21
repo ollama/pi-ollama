@@ -166,6 +166,34 @@ JSON.stringify({model:ctx.model?.id,contextWindow:ctx.model?.contextWindow})+'\\
         assert.equal(requests.length, before + 1, 'Disabled retries produce one failing request');
       }
     });
+    await t.test('web tools can be toggled with the standalone tools enabled', async () => {
+      status = 200;
+      const legacy = join(root, 'standalone-web.ts');
+      await writeFile(legacy, `import {Type} from 'typebox';
+export default function(pi) {
+  for (const name of ['web_search', 'web_fetch']) {
+    pi.registerTool({name, label: name, description: 'Standalone web tool', parameters: Type.Object({}),
+      async execute() { return {content: [], details: {}}; }});
+  }
+}`);
+      const args = ['--no-session', '--no-context-files', '--model', `ollama/${local}`];
+      const declaredWebTools = (request: Record<string, any>) => request.tools
+        .map((tool: {function: {name: string}}) => tool.function.name)
+        .filter((name: string) => name.includes('web_')).sort();
+      const before = requests.length;
+      const result = await run([...args, '-e', legacy, '-p', 'Reply READY.', '/web on', 'Reply READY.', '/web off', 'Reply READY.']);
+      assert.equal(result.code, 0, result.output);
+      assert.deepEqual(requests.slice(before).map(declaredWebTools), [
+        ['web_fetch', 'web_search'],
+        ['ollama_web_fetch', 'ollama_web_search'],
+        ['web_fetch', 'web_search'],
+      ]);
+
+      const headless = await run([...args, '--tools', '+web_search,+web_fetch', '-p', 'Reply READY.']);
+      assert.equal(headless.code, 0, headless.output);
+      assert.equal(requests.length, before + 4);
+      assert.deepEqual(declaredWebTools(requests.at(-1)!), ['web_fetch', 'web_search']);
+    });
   } finally {
     server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));

@@ -6,7 +6,7 @@ import test from 'node:test';
 import type {ExtensionAPI, ExtensionToolContext, ToolDefinition} from '@earendil-works/pi-coding-agent';
 import {registerWebTools} from '../src/web-tools.ts';
 
-test('web tools keep Ollama Cloud credentials on the fixed web endpoints', async t => {
+test('web tools keep Ollama Cloud credentials on the fixed web endpoints when names overlap', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'pi-web-auth-'));
   const variables = ['PI_CODING_AGENT_DIR', 'OLLAMA_API_KEY', 'OLLAMA_HOST'] as const;
   const previous = {...process.env};
@@ -28,6 +28,9 @@ test('web tools keep Ollama Cloud credentials on the fixed web endpoints', async
   const calls: {url: string; authorization: string | null; method?: string; redirect?: RequestRedirect; body: unknown}[] = [];
   let status = 200;
   registerWebTools({
+    on(_event: string, handler: (event: object, ctx: object) => void) { handler({}, {}); },
+    getAllTools() { return [{name: 'web_search'}, {name: 'web_fetch'}]; },
+    getSettings() { return {}; },
     registerTool(tool: ToolDefinition) { tools.set(tool.name, tool); },
     registerCommand() {},
   } as unknown as ExtensionAPI, async (input, init) => {
@@ -40,8 +43,8 @@ test('web tools keep Ollama Cloud credentials on the fixed web endpoints', async
     }
     return Response.json({title: 'Example Domain', content: 'A page', links: null});
   });
-  const search = () => tools.get('web_search')!.execute('search', {query: 'Example Domain'}, undefined, undefined, {} as ExtensionToolContext);
-  const fetch = () => tools.get('web_fetch')!.execute('fetch', {url: 'https://example.com/'}, undefined, undefined, {} as ExtensionToolContext);
+  const search = () => tools.get('ollama_web_search')!.execute('search', {query: 'Example Domain'}, undefined, undefined, {} as ExtensionToolContext);
+  const fetch = () => tools.get('ollama_web_fetch')!.execute('fetch', {url: 'https://example.com/'}, undefined, undefined, {} as ExtensionToolContext);
 
   assert.deepEqual((await search()).details, {
     results: [{title: 'Example', url: 'https://example.com/', content: 'A result'}],
