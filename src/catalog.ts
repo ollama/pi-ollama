@@ -10,19 +10,21 @@ export const DEFAULT_HOST = 'http://127.0.0.1:11434';
 export const DEFAULT_OUTPUT_TOKENS = 65536;
 const LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 
+interface ModelDetails {context_length?: number; format?: string; runner?: string}
 export interface Tag {
   name: string;
   digest?: string;
   remote_host?: string;
   remote_model?: string;
   capabilities?: string[];
-  details?: {context_length?: number};
+  details?: ModelDetails;
 }
 export interface Show {
   capabilities?: string[];
   thinking?: {values?: (string | boolean)[]; default?: string | boolean};
   model_info?: Record<string, unknown>;
   parameters?: string;
+  details?: ModelDetails;
   remote_model?: string;
   remote_host?: string;
 }
@@ -32,6 +34,7 @@ export interface Entry {tag: Tag; show: Show}
 export type Fetch = typeof globalThis.fetch;
 interface SkippedModel {id: string; reason: string}
 interface AllocationSnapshot {models: Allocation[]; revision: number}
+interface ConfiguredContext {host: string; name: string; digest: string; length: number}
 
 export function serverURL(value = DEFAULT_HOST): string {
   const url = new URL(value.includes('://') ? value : `http://${value}`);
@@ -62,6 +65,18 @@ export function advertisedContext(show: Show): number | undefined {
 
 export function isCloud(entry: Entry): boolean {
   return !!(entry.tag.remote_host || entry.tag.remote_model || entry.show.remote_host || entry.show.remote_model);
+}
+
+function modelfileContext(show: Show): number | undefined {
+  // Ollama honors an explicit num_ctx for llama-server, capped by the trained
+  // context. Its automatic memory fallback applies only to automatic sizes.
+  if (show.details?.runner !== 'llamacpp' || show.details.format !== 'gguf'
+    || !show.capabilities?.includes('completion') || typeof show.parameters !== 'string') return;
+  const lines = show.parameters.split(/\r?\n/).filter(line => /^num_ctx(?:\s|$)/.test(line));
+  const value = lines.length === 1 ? /^num_ctx\s+([1-9]\d*)\s*$/.exec(lines[0])?.[1] : undefined;
+  const configured = Number(value);
+  const maximum = advertisedContext(show);
+  if (Number.isSafeInteger(configured) && maximum) return Math.min(configured, maximum);
 }
 
 function listedMetadata(tag: Tag, directCloud: boolean): Show | undefined {
@@ -121,6 +136,7 @@ export class Catalog {
   private outputLimits = new Map<string, number>();
   private allocationRevision = 0;
   private allocationClock = {value: 0};
+  private configuredContext?: ConfiguredContext;
   private shows = new Map<string, Show>();
   private unavailable: SkippedModel[] = [];
   private preparationErrors = new Map<string, Error>();
@@ -152,6 +168,7 @@ export class Catalog {
     if (!sameHost) {
       this.preparationErrors.clear();
       this.cloudCatalog = undefined;
+      this.configuredContext = undefined;
     }
     this.host = next.host;
     this.entries = next.entries;
@@ -222,6 +239,8 @@ export class Catalog {
     return this.modelEntries().flatMap(entry => {
       const model = modelFrom(entry, this.host, this.findAllocation(entry), this.provider, this.outputLimits.get(entry.tag.name));
       if (!model) return [];
+      const configured = this.contextFromModelfile(entry);
+      if (configured) model.contextWindow = Math.min(model.contextWindow, configured);
       return [{...model, id: this.directCloud ? cloudModelId(model.id) : model.id,
         name: !this.directCloud && isCloud(entry) ? model.name.replace('Cloud', 'Cloud via server') : model.name}];
     });
@@ -266,6 +285,28 @@ export class Catalog {
     return Number.isSafeInteger(allocated.context_length) && Number(allocated.context_length) > 0 ? allocated.context_length : undefined;
   }
 
+  private contextFromModelfile(entry: Entry): number | undefined {
+    const configured = this.configuredContext;
+    if (configured?.host === this.host && configured.name === entry.tag.name && configured.digest === entry.tag.digest
+      && !isCloud(entry) && !this.findAllocation(entry)) return configured.length;
+  }
+
+  private async readConfiguredContext(entry: Entry, signal?: AbortSignal): Promise<ConfiguredContext | undefined> {
+    const {name, digest, details} = entry.tag;
+    if (!digest || details?.runner !== 'llamacpp' || details.format !== 'gguf' || this.findAllocation(entry)) return;
+    const host = this.host;
+    try {
+      // The list gives the trained maximum. Read the selected model's current
+      // parameters before relying on a bound while the model is unloaded.
+      const show = await this.json<Show>('/api/show', {model: name}, signal, 1500);
+      if (isCloud({tag: entry.tag, show})) return;
+      const length = modelfileContext(show);
+      if (length && host === this.host && this.entry(name)?.tag.digest === digest) return {host, name, digest, length};
+    } catch (error) {
+      if (signal?.aborted) throw error;
+    }
+  }
+
   private async readAllocations(signal?: AbortSignal): Promise<AllocationSnapshot> {
     // Forks share this clock so a slow discovery pass cannot replace a newer
     // selected-model check with an older /api/ps snapshot.
@@ -301,6 +342,7 @@ export class Catalog {
       this.cloudCatalog = undefined;
       this.allocationRevision = 0; this.allocationClock = {value: 0};
       this.preparationErrors.clear();
+      this.configuredContext = undefined;
     }
     const [tags, allocationSnapshot, outputLimits] = await Promise.all([
       this.json<{models?: Tag[]}>('/api/tags', undefined, signal),
@@ -366,8 +408,11 @@ export class Catalog {
       throw new MissingModelError(id, this.host, local);
     }
     if (isCloud(entry)) return;
+    this.configuredContext = undefined;
     this.applyAllocations(await this.readAllocations(signal));
     if (!this.allocation(id)) {
+      this.configuredContext = await this.readConfiguredContext(entry, signal);
+      if (this.contextFromModelfile(entry) || this.allocation(id)) return;
       // Empty prompt loads only the selected installed model. Never pull models or generate text.
       onLoad?.();
       try {
@@ -388,9 +433,11 @@ export class Catalog {
     if (!entry) throw new Error(`Ollama model "${model.id}" is unavailable. Use /model to choose an available model.`);
     if (isCloud(entry)) return;
     const actual = this.allocation(model.id);
-    if (!actual) throw new Error(`The active context for "${model.id}" is unknown. Check Ollama is running, then select the model again.`);
-    if (model.contextWindow > actual) {
-      throw new Error(`Pi is configured for ${model.contextWindow} context tokens, but Ollama allocated ${actual}. Set the model's contextWindow to ${actual}, or increase Ollama's allocation and select it again.`);
+    const context = actual ?? this.contextFromModelfile(entry);
+    if (!context) throw new Error(`The active context for "${model.id}" is unknown. Check Ollama is running, then select the model again.`);
+    if (model.contextWindow > context) {
+      const limit = actual ? `Ollama allocated ${context}` : `the Ollama Modelfile sets a context limit of ${context}`;
+      throw new Error(`Pi is configured for ${model.contextWindow} context tokens, but ${limit}. Set the model's contextWindow to ${context}, or increase Ollama's allocation and select it again.`);
     }
   }
 }

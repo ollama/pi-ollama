@@ -262,6 +262,47 @@ test('selected-model preparation loads only that model with no prompt generation
   assert.deepEqual(loading, []);
 });
 
+test('a fixed llama-server context skips the cold preload and an unknown context still verifies the runner', async () => {
+  const details = {format: 'gguf', runner: 'llamacpp', context_length: 262144};
+  const tag = {...local.tag, capabilities: ['completion'], details};
+  const calls: string[] = [];
+  let parameters = 'temperature                    0.8\nnum_ctx                        32768';
+  let activeContext: number | undefined;
+  const catalog = new Catalog('http://localhost:11434', async input => {
+    const {pathname} = new URL(String(input));
+    calls.push(pathname);
+    if (pathname === '/api/tags') return Response.json({models: [tag]});
+    if (pathname === '/api/ps') return Response.json({models: activeContext ? [{...tag, context_length: activeContext}] : []});
+    if (pathname === '/api/show') return Response.json({...local.show, details, parameters});
+    if (pathname === '/api/generate') { activeContext = 8192; return Response.json({done: true, done_reason: 'load'}); }
+    return new Response('Not found', {status: 404});
+  });
+  await catalog.refresh();
+  calls.length = 0;
+  await catalog.prepare(tag.name);
+  assert.deepEqual(calls, ['/api/ps', '/api/show']);
+  assert.equal(catalog.allocation(tag.name), undefined, 'A configured limit is not a loaded allocation');
+  const cold = catalog.models()[0];
+  assert.equal(cold.contextWindow, 32768);
+  catalog.guard(cold);
+  assert.throws(() => catalog.guard({...cold, contextWindow: 65536}), /Modelfile sets a context limit of 32768/);
+
+  activeContext = 16384;
+  calls.length = 0;
+  await catalog.prepare(tag.name);
+  assert.deepEqual(calls, ['/api/ps']);
+  assert.equal(catalog.models()[0].contextWindow, 16384);
+  assert.throws(() => catalog.guard(cold), /Ollama allocated 16384/);
+
+  activeContext = undefined;
+  parameters = 'num_ctx                        0';
+  calls.length = 0;
+  await catalog.prepare(tag.name);
+  assert.deepEqual(calls, ['/api/ps', '/api/show', '/api/generate', '/api/ps']);
+  assert.equal(catalog.models()[0].contextWindow, 8192);
+  catalog.guard(catalog.models()[0]);
+});
+
 test('errors give route-appropriate recovery and preserve overflow/retry diagnostics', () => {
   assert.match(explainError('401 Unauthorized', 'http://localhost:11434'), /\/login ollama/);
   assert.match(explainError("404 model 'gone' not found", 'http://localhost:11434'), /\/model/);
