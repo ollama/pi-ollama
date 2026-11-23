@@ -160,6 +160,25 @@ test('notice explains missing metadata while chat-only models stay available', a
   assert.equal(catalog.discoveryNotice(), 'Ollama: 1 model available. Couldn’t list 1 entry:\n• no-metadata — missing model metadata');
 });
 
+test('decision and embedding models are omitted without a failed-discovery notice', async () => {
+  const catalog = new Catalog('http://localhost:11434', async (input, init) => {
+    const path = new URL(String(input)).pathname;
+    if (path === '/api/tags') return Response.json({models: [local.tag, {name: 'clef:27b:cloud'}, {name: 'embedding:latest'}]});
+    if (path === '/api/ps') return Response.json({models: []});
+    if (path === '/api/show') {
+      const {model} = JSON.parse(String(init?.body));
+      if (model === 'clef:27b:cloud') return Response.json({capabilities: ['decision', 'vision'],
+        model_info: {'general.architecture': 'qwen35', 'qwen35.context_length': 65536}});
+      if (model === 'embedding:latest') return Response.json({capabilities: ['embedding']});
+      return Response.json(local.show);
+    }
+    throw new Error('Unexpected endpoint');
+  });
+  await catalog.refresh();
+  assert.deepEqual(catalog.models().map(model => model.id), [local.tag.name]);
+  assert.equal(catalog.discoveryNotice(), undefined);
+});
+
 test('selected-model preparation loads only that model with no prompt generation', async () => {
   const calls: {path: string; data: unknown}[] = [];
   let loaded = false;
@@ -167,7 +186,7 @@ test('selected-model preparation loads only that model with no prompt generation
     const path = new URL(String(input)).pathname;
     const data = init?.body ? JSON.parse(String(init.body)) : undefined;
     calls.push({path, data});
-    if (path === '/api/tags') return Response.json({models: [local.tag]});
+    if (path === '/api/tags') return Response.json({models: [local.tag, {name: 'other:latest'}]});
     if (path === '/api/show') return Response.json(local.show);
     if (path === '/api/ps') return Response.json({models: loaded ? [{name: local.tag.name, digest: 'a', context_length: 65536}] : []});
     if (path === '/api/generate') { loaded = true; return Response.json({done: true, done_reason: 'load'}); }
@@ -175,12 +194,21 @@ test('selected-model preparation loads only that model with no prompt generation
   };
   const catalog = new Catalog('http://localhost:11434', fetcher);
   await catalog.refresh();
+  calls.length = 0;
+  const loading: string[] = [];
   assert.throws(() => catalog.guard(catalog.models()[0]), /unknown/);
-  await catalog.prepare(local.tag.name);
+  await catalog.prepare(local.tag.name, undefined, () => { loading.push(local.tag.name); });
   assert.equal(catalog.models()[0].contextWindow, 65536);
+  assert.deepEqual(loading, [local.tag.name]);
+  assert.deepEqual(calls.map(call => call.path), ['/api/ps', '/api/generate', '/api/ps']);
   assert.deepEqual(calls.filter(c => c.path === '/api/generate'), [{path: '/api/generate', data: {model: 'local:latest', prompt: '', stream: false}}]);
   catalog.guard(catalog.models()[0]);
   assert.throws(() => catalog.guard({...catalog.models()[0], contextWindow: 262144}), /65536/);
+  calls.length = 0;
+  loading.length = 0;
+  await catalog.prepare(local.tag.name, undefined, () => { loading.push(local.tag.name); });
+  assert.deepEqual(calls.map(call => call.path), ['/api/ps']);
+  assert.deepEqual(loading, []);
 });
 
 test('errors give route-appropriate recovery and preserve overflow/retry diagnostics', () => {

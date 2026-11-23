@@ -76,7 +76,9 @@ export default async function ollama(pi: ExtensionAPI) {
         await source.refresh(host, AbortSignal.timeout(15000));
       }
       if (ctx.hasUI) ctx.ui.setStatus('ollama', 'Checking Ollama context…');
-      await source.prepare(selected.id, AbortSignal.timeout(65000));
+      await source.prepare(selected.id, AbortSignal.timeout(65000), () => {
+        if (ctx.hasUI) ctx.ui.setStatus('ollama', `Loading ${selected.id} in Ollama…`);
+      });
       // Recompose the discovered metadata through Pi so manual models.json
       // overrides retain precedence. No default, auth, or models file is written.
       await ctx.modelRegistry.refresh({providers: [source.provider], allowNetwork: false});

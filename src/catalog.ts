@@ -217,6 +217,9 @@ export class Catalog {
     const listed = new Set(models.map(model => this.directCloud ? model.id.slice(CLOUD_PREFIX.length) : model.id));
     const skipped = [...this.unavailable, ...this.modelEntries()
       .filter(entry => !listed.has(entry.tag.name))
+      // An explicit non-chat capability is an expected omission from Pi's picker.
+      // Missing capabilities still indicate incomplete metadata and need a notice.
+      .filter(entry => !entry.show.capabilities?.length || entry.show.capabilities.includes('completion'))
       .map(entry => ({id: entry.tag.name, reason: advertisedContext(entry.show)
         ? 'no chat capability reported' : 'missing model metadata'}))]
       .sort((a, b) => a.id.localeCompare(b.id));
@@ -325,9 +328,9 @@ export class Catalog {
     this.discoveryError = undefined;
   }
 
-  async prepare(id: string, signal?: AbortSignal): Promise<void> {
+  async prepare(id: string, signal?: AbortSignal, onLoad?: () => void): Promise<void> {
     try {
-      await this.prepareModel(id, signal);
+      await this.prepareModel(id, signal, onLoad);
       this.preparationErrors.delete(id);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -338,7 +341,7 @@ export class Catalog {
     }
   }
 
-  private async prepareModel(id: string, signal?: AbortSignal): Promise<void> {
+  private async prepareModel(id: string, signal?: AbortSignal, onLoad?: () => void): Promise<void> {
     const entry = this.entry(id);
     if (!entry) {
       // Known Cloud aliases and installed entries with unavailable metadata
@@ -350,6 +353,7 @@ export class Catalog {
     this.applyAllocations(await this.readAllocations(signal));
     if (!this.allocation(id)) {
       // Empty prompt loads only the selected installed model. Never pull models or generate text.
+      onLoad?.();
       try {
         await this.json('/api/generate', {model: id, prompt: '', stream: false}, signal, 60000);
       } catch (error) {

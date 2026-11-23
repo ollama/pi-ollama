@@ -20,6 +20,7 @@ test('a prompt waits for an in-progress model load and uses its verified context
   let announceLoad!: () => void;
   const loadStarted = new Promise<void>(resolve => { announceLoad = resolve; });
   const loadAllowed = new Promise<void>(resolve => { finishLoad = resolve; });
+  const statuses: (string | undefined)[] = [];
   process.env.PI_CODING_AGENT_DIR = agentDir;
   process.env.OLLAMA_HOST = 'http://example.test';
   globalThis.fetch = async input => {
@@ -37,7 +38,8 @@ test('a prompt waits for an in-progress model load and uses its verified context
   };
   const ctx = {
     get model() { return selected; },
-    hasUI: false, mode: 'json',
+    hasUI: true, mode: 'tui',
+    ui: {setStatus(_key: string, value?: string) { statuses.push(value); }},
     modelRegistry: {
       async refresh() {},
       find: () => provider.getModels().find(model => model.id === selected.id),
@@ -58,6 +60,7 @@ test('a prompt waits for an in-progress model load and uses its verified context
     selected = provider!.getModels()[0];
     const selection = handlers.get('model_select')!({}, ctx);
     await loadStarted;
+    assert.deepEqual(statuses, ['Checking Ollama context…', 'Loading local:latest in Ollama…']);
     let promptFinished = false;
     const prompt = handlers.get('before_agent_start')!({messageType: 'user'}, ctx)
       .then(() => { promptFinished = true; });
@@ -67,6 +70,7 @@ test('a prompt waits for an in-progress model load and uses its verified context
     await Promise.all([selection, prompt]);
     assert.equal(finishedBeforeLoad, false, 'The prompt must wait while context preparation is in progress');
     assert.equal(selected.contextWindow, 65536);
+    assert.equal(statuses.at(-1), undefined, 'The status clears when preparation completes');
   } finally {
     finishLoad();
     globalThis.fetch = originalFetch;
