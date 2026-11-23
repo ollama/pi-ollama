@@ -15,6 +15,8 @@ export interface Tag {
   digest?: string;
   remote_host?: string;
   remote_model?: string;
+  capabilities?: string[];
+  details?: {context_length?: number};
 }
 export interface Show {
   capabilities?: string[];
@@ -60,6 +62,19 @@ export function advertisedContext(show: Show): number | undefined {
 
 export function isCloud(entry: Entry): boolean {
   return !!(entry.tag.remote_host || entry.tag.remote_model || entry.show.remote_host || entry.show.remote_model);
+}
+
+function listedMetadata(tag: Tag, directCloud: boolean): Show | undefined {
+  const capabilities = tag.capabilities;
+  if (!capabilities?.length) return;
+  if (!capabilities.includes('completion')) return {capabilities};
+  // The list has no named Thinking controls. Installed Cloud aliases also need
+  // /show to verify their pinned remote version is still available.
+  if (capabilities.includes('thinking') || !directCloud
+    && (tag.remote_host || tag.remote_model || /[:-]cloud$/i.test(tag.name))) return;
+  const context = tag.details?.context_length;
+  if (!Number.isSafeInteger(context) || Number(context) <= 0) return;
+  return {capabilities, model_info: {'model.context_length': context}};
 }
 
 export function modelFrom(entry: Entry, host: string, allocation?: Allocation, provider = PROVIDER, maxOutputTokens?: number): Model<'openai-completions'> | undefined {
@@ -287,20 +302,21 @@ export class Catalog {
       this.allocationRevision = 0; this.allocationClock = {value: 0};
       this.preparationErrors.clear();
     }
-    const tags = await this.json<{models?: Tag[]}>('/api/tags', undefined, signal);
-    const [allocationSnapshot, outputLimits] = await Promise.all([
+    const [tags, allocationSnapshot, outputLimits] = await Promise.all([
+      this.json<{models?: Tag[]}>('/api/tags', undefined, signal),
       this.directCloud ? undefined : this.readAllocations(signal),
       this.directCloud ? new Map<string, number>() : this.readOutputLimits(signal),
     ]);
     const pending = [...(tags.models ?? [])];
     const entries: Entry[] = [];
     const unavailable: SkippedModel[] = [];
-    // Bounded concurrency; metadata is cached by host/model/digest within this Pi process.
-    await Promise.all(Array.from({length: Math.min(4, pending.length)}, async () => {
+    // Bound outstanding metadata requests without serializing the Cloud catalog
+    // into many small batches. Cache fallback details by host/model/digest.
+    await Promise.all(Array.from({length: Math.min(8, pending.length)}, async () => {
       while (pending.length) {
         const tag = pending.shift()!;
         const key = `${tag.name}:${tag.digest ?? ''}`;
-        let show = this.shows.get(key);
+        let show = listedMetadata(tag, this.directCloud) ?? this.shows.get(key);
         if (!show) {
           try { show = await this.json<Show>('/api/show', {model: tag.name}, signal); }
           catch (error) {
@@ -328,11 +344,10 @@ export class Catalog {
     this.discoveryError = undefined;
   }
 
-  async prepare(id: string, signal?: AbortSignal, options: {load?: boolean; onLoad?: () => void} = {}): Promise<boolean> {
+  async prepare(id: string, signal?: AbortSignal, onLoad?: () => void): Promise<void> {
     try {
-      const ready = await this.prepareModel(id, signal, options);
+      await this.prepareModel(id, signal, onLoad);
       this.preparationErrors.delete(id);
-      return ready;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       const failure = error instanceof MissingModelError || error instanceof OllamaConnectionError ? error
@@ -342,7 +357,7 @@ export class Catalog {
     }
   }
 
-  private async prepareModel(id: string, signal: AbortSignal | undefined, {load = true, onLoad}: {load?: boolean; onLoad?: () => void}): Promise<boolean> {
+  private async prepareModel(id: string, signal?: AbortSignal, onLoad?: () => void): Promise<void> {
     const entry = this.entry(id);
     if (!entry) {
       // Known Cloud aliases and installed entries with unavailable metadata
@@ -350,10 +365,9 @@ export class Catalog {
       const local = !this.directCloud && !/(?:[:\-]cloud)$/i.test(id) && !this.unavailable.some(model => model.id === id);
       throw new MissingModelError(id, this.host, local);
     }
-    if (isCloud(entry)) return true;
+    if (isCloud(entry)) return;
     this.applyAllocations(await this.readAllocations(signal));
     if (!this.allocation(id)) {
-      if (!load) return false;
       // Empty prompt loads only the selected installed model. Never pull models or generate text.
       onLoad?.();
       try {
@@ -365,7 +379,6 @@ export class Catalog {
       this.applyAllocations(await this.readAllocations(signal));
     }
     if (!this.allocation(id)) throw new Error(`Ollama did not report an active context for "${id}". Check ollama ps before retrying.`);
-    return true;
   }
 
   guard(model: Model<Api>): void {

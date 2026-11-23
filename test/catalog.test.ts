@@ -71,6 +71,57 @@ test('optional recommendations provide exact-model output limits and survive cat
   assert.ok(published.models().every(model => model.maxTokens === 65536), 'Missing optional metadata must restore the default budget');
 });
 
+test('complete list metadata avoids detail lookups while Thinking, incomplete entries, and pinned aliases still verify details', async () => {
+  const shown: string[] = [];
+  let context = 131072;
+  const catalog = new Catalog('http://localhost:11434', async (input, init) => {
+    const path = new URL(String(input)).pathname;
+    if (path === '/api/tags') return Response.json({models: [
+      {name: 'listed:latest', digest: 'same', capabilities: ['completion', 'tools', 'vision'], details: {context_length: context}},
+      {name: 'decision', capabilities: ['decision', 'vision']},
+      {name: 'thinking', capabilities: ['completion', 'thinking'], details: {context_length: 131072}},
+      {name: 'incomplete', capabilities: ['completion'], details: {context_length: 0}},
+      {name: 'pinned:cloud', remote_model: 'pinned:release', capabilities: ['completion'], details: {context_length: 65536}},
+    ]});
+    if (path === '/api/ps') return Response.json({models: []});
+    if (path === '/api/show') {
+      const {model} = JSON.parse(String(init?.body));
+      shown.push(model);
+      return model === 'pinned:cloud' ? new Response('Gone', {status: 410})
+        : Response.json({...local.show, thinking: {values: [false, 'high']}});
+    }
+    return new Response('Not found', {status: 404});
+  });
+  await catalog.refresh();
+  assert.deepEqual(shown.sort(), ['incomplete', 'pinned:cloud', 'thinking']);
+  const listed = catalog.models().find(model => model.id === 'listed:latest')!;
+  assert.equal(listed.contextWindow, context);
+  assert.deepEqual(listed.input, ['text', 'image']);
+  assert.equal(catalog.models().find(model => model.id === 'thinking')!.thinkingLevelMap?.high, 'high');
+  assert.match(catalog.discoveryNotice()!, /pinned:cloud — model details unavailable \(410\)/);
+  context = 65536;
+  await catalog.refresh();
+  assert.equal(catalog.models().find(model => model.id === 'listed:latest')!.contextWindow, context,
+    'Fresh list metadata must update context even when the model digest is unchanged');
+});
+
+test('a full catalog fetches detail metadata concurrently with at most eight outstanding requests', {timeout: 5000}, async () => {
+  let active = 0, maximum = 0;
+  const catalog = new Catalog('https://ollama.com', async input => {
+    const path = new URL(String(input)).pathname;
+    if (path === '/api/tags') return Response.json({models: Array.from({length: 25}, (_, i) => ({name: `model-${i}`}))});
+    assert.equal(path, '/api/show');
+    maximum = Math.max(maximum, ++active);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    active--;
+    return Response.json(local.show);
+  }, true);
+  await catalog.refresh();
+  assert.equal(maximum, 8);
+  assert.equal(active, 0);
+  assert.equal(catalog.models().length, 25);
+});
+
 test('copied aliases use one matching digest allocation while mismatches and ambiguous runners stay unknown', async () => {
   let allocations = [{name: 'original:latest', digest: 'a', context_length: 65536}];
   const catalog = new Catalog('http://localhost:11434', async input => {
@@ -197,12 +248,7 @@ test('selected-model preparation loads only that model with no prompt generation
   calls.length = 0;
   const loading: string[] = [];
   assert.throws(() => catalog.guard(catalog.models()[0]), /unknown/);
-  assert.equal(await catalog.prepare(local.tag.name, undefined, {load: false, onLoad() { loading.push(local.tag.name); }}), false);
-  assert.deepEqual(calls.map(call => call.path), ['/api/ps']);
-  assert.equal(loading.length, 0);
-  assert.throws(() => catalog.guard(catalog.models()[0]), /unknown/);
-  calls.length = 0;
-  await catalog.prepare(local.tag.name, undefined, {onLoad() { loading.push(local.tag.name); }});
+  await catalog.prepare(local.tag.name, undefined, () => { loading.push(local.tag.name); });
   assert.equal(catalog.models()[0].contextWindow, 65536);
   assert.deepEqual(loading, [local.tag.name]);
   assert.deepEqual(calls.map(call => call.path), ['/api/ps', '/api/generate', '/api/ps']);
@@ -211,7 +257,7 @@ test('selected-model preparation loads only that model with no prompt generation
   assert.throws(() => catalog.guard({...catalog.models()[0], contextWindow: 262144}), /65536/);
   calls.length = 0;
   loading.length = 0;
-  assert.equal(await catalog.prepare(local.tag.name, undefined, {load: false, onLoad() { loading.push(local.tag.name); }}), true);
+  await catalog.prepare(local.tag.name, undefined, () => { loading.push(local.tag.name); });
   assert.deepEqual(calls.map(call => call.path), ['/api/ps']);
   assert.deepEqual(loading, []);
 });

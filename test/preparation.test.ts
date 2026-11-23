@@ -7,9 +7,7 @@ import type {Api, Model, Provider} from '@earendil-works/pi-ai';
 import type {ExtensionAPI, ExtensionContext} from '@earendil-works/pi-coding-agent';
 import ollama from '../index.ts';
 
-for (const hasMessages of [false, true]) test(hasMessages
-  ? 'existing history waits for a model load before selection completes'
-  : 'an empty chat selects without loading, then verifies context before its first prompt', {timeout: 5000}, async () => {
+test('a prompt waits for an in-progress model load and uses its verified context', async () => {
   const agentDir = await mkdtemp(join(tmpdir(), 'pi-preparation-test-'));
   const previousDir = process.env.PI_CODING_AGENT_DIR;
   const previousHost = process.env.OLLAMA_HOST;
@@ -42,7 +40,6 @@ for (const hasMessages of [false, true]) test(hasMessages
     get model() { return selected; },
     hasUI: true, mode: 'tui',
     ui: {setStatus(_key: string, value?: string) { statuses.push(value); }},
-    sessionManager: {getBranch: () => hasMessages ? [{type: 'message'}] : []},
     modelRegistry: {
       async refresh() {},
       find: () => provider.getModels().find(model => model.id === selected.id),
@@ -62,17 +59,11 @@ for (const hasMessages of [false, true]) test(hasMessages
     await ollama(pi);
     selected = provider!.getModels()[0];
     const selection = handlers.get('model_select')!({}, ctx);
-    if (!hasMessages) {
-      await selection;
-      assert.equal(loaded, false, 'Selecting a model in an empty chat must not load it');
-      assert.deepEqual(statuses, ['Checking Ollama context…', undefined]);
-      statuses.length = 0;
-    }
+    await loadStarted;
+    assert.deepEqual(statuses, ['Checking Ollama context…', 'Loading local:latest in Ollama…']);
     let promptFinished = false;
     const prompt = handlers.get('before_agent_start')!({messageType: 'user'}, ctx)
       .then(() => { promptFinished = true; });
-    await loadStarted;
-    assert.deepEqual(statuses, ['Checking Ollama context…', 'Loading local:latest in Ollama…']);
     await new Promise<void>(resolve => setImmediate(resolve));
     const finishedBeforeLoad = promptFinished;
     finishLoad();

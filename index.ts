@@ -61,7 +61,7 @@ export default async function ollama(pi: ExtensionAPI) {
   if (defaultSetup) pi.on('session_shutdown', (_, ctx) => saveDefaultFromSession(ctx));
 
   let preparing: Promise<void> | undefined;
-  async function prepareSelected(ctx: ExtensionContext, load = false) {
+  async function prepareSelected(ctx: ExtensionContext) {
     const selected = ctx.model;
     const source = selected?.provider === PROVIDER ? selected.id.startsWith(CLOUD_PREFIX) ? cloud : catalog : undefined;
     if (!source || !selected || preparing) return;
@@ -76,9 +76,8 @@ export default async function ollama(pi: ExtensionAPI) {
         await source.refresh(host, AbortSignal.timeout(15000));
       }
       if (ctx.hasUI) ctx.ui.setStatus('ollama', 'Checking Ollama context…');
-      const ready = await source.prepare(selected.id, AbortSignal.timeout(65000), {
-        load,
-        onLoad() { if (ctx.hasUI) ctx.ui.setStatus('ollama', `Loading ${selected.id} in Ollama…`); },
+      await source.prepare(selected.id, AbortSignal.timeout(65000), () => {
+        if (ctx.hasUI) ctx.ui.setStatus('ollama', `Loading ${selected.id} in Ollama…`);
       });
       // Recompose the discovered metadata through Pi so manual models.json
       // overrides retain precedence. No default, auth, or models file is written.
@@ -87,7 +86,7 @@ export default async function ollama(pi: ExtensionAPI) {
       if (refreshed && refreshed.contextWindow !== selected.contextWindow && ctx.model?.provider === selected.provider && ctx.model.id === selected.id) {
         await pi.setModel(refreshed);
       }
-      if (ready) source.guard(refreshed ?? selected);
+      source.guard(refreshed ?? selected);
     } catch (error) {
       // The request guard retains this expected failure. Let it produce Pi's
       // normal request error instead of also reporting an extension stack.
@@ -164,9 +163,7 @@ export default async function ollama(pi: ExtensionAPI) {
       launchFailure('Ollama Cloud needs an API key. Run /login ollama in Pi, or set OLLAMA_API_KEY.');
     }
     const finishDefaultSetup = event.reason === 'startup' ? defaultSetup?.start(ctx) : undefined;
-    // Opening an empty chat should not load model weights. Existing history can
-    // trigger compaction before before_agent_start, so verify it immediately.
-    const failure = finishDefaultSetup ? undefined : await prepareSelected(ctx, session.messages.length > 0);
+    const failure = finishDefaultSetup ? undefined : await prepareSelected(ctx);
     finishDefaultSetup?.();
     if (failure && ctx.mode !== 'tui') launchFailure(failure.message);
     if (failure && ctx.mode === 'tui') ctx.ui.notify(failure.message, 'error');
@@ -188,8 +185,7 @@ export default async function ollama(pi: ExtensionAPI) {
     // Startup restoration and context refreshes can also call pi.setModel().
     const saveDefault = sessionReady && !preparing && ctx.mode === 'tui'
       && (event.source === 'set' || event.source === 'cycle');
-    const hasMessages = ctx.sessionManager?.getBranch().some(entry => entry.type === 'message') ?? false;
-    const failure = await prepareSelected(ctx, hasMessages);
+    const failure = await prepareSelected(ctx);
     if (failure && ctx.mode === 'tui') ctx.ui.notify(failure.message, 'error');
     const model = ctx.model;
     if (!saveDefault || failure || !model || model.provider === 'unknown') return;
@@ -212,7 +208,7 @@ export default async function ollama(pi: ExtensionAPI) {
     // A user can submit while model_select is still loading context. Wait here;
     // model_select itself must stay reentrant when preparation updates metadata.
     while (preparing) await preparing;
-    await prepareSelected(ctx, true);
+    await prepareSelected(ctx);
   });
   pi.on('agent_end', (event, ctx) => {
     hasSubmittedImages = false;
