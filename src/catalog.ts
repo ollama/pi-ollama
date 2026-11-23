@@ -328,10 +328,11 @@ export class Catalog {
     this.discoveryError = undefined;
   }
 
-  async prepare(id: string, signal?: AbortSignal, onLoad?: () => void): Promise<void> {
+  async prepare(id: string, signal?: AbortSignal, options: {load?: boolean; onLoad?: () => void} = {}): Promise<boolean> {
     try {
-      await this.prepareModel(id, signal, onLoad);
+      const ready = await this.prepareModel(id, signal, options);
       this.preparationErrors.delete(id);
+      return ready;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       const failure = error instanceof MissingModelError || error instanceof OllamaConnectionError ? error
@@ -341,7 +342,7 @@ export class Catalog {
     }
   }
 
-  private async prepareModel(id: string, signal?: AbortSignal, onLoad?: () => void): Promise<void> {
+  private async prepareModel(id: string, signal: AbortSignal | undefined, {load = true, onLoad}: {load?: boolean; onLoad?: () => void}): Promise<boolean> {
     const entry = this.entry(id);
     if (!entry) {
       // Known Cloud aliases and installed entries with unavailable metadata
@@ -349,9 +350,10 @@ export class Catalog {
       const local = !this.directCloud && !/(?:[:\-]cloud)$/i.test(id) && !this.unavailable.some(model => model.id === id);
       throw new MissingModelError(id, this.host, local);
     }
-    if (isCloud(entry)) return;
+    if (isCloud(entry)) return true;
     this.applyAllocations(await this.readAllocations(signal));
     if (!this.allocation(id)) {
+      if (!load) return false;
       // Empty prompt loads only the selected installed model. Never pull models or generate text.
       onLoad?.();
       try {
@@ -363,6 +365,7 @@ export class Catalog {
       this.applyAllocations(await this.readAllocations(signal));
     }
     if (!this.allocation(id)) throw new Error(`Ollama did not report an active context for "${id}". Check ollama ps before retrying.`);
+    return true;
   }
 
   guard(model: Model<Api>): void {

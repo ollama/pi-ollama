@@ -197,7 +197,12 @@ test('selected-model preparation loads only that model with no prompt generation
   calls.length = 0;
   const loading: string[] = [];
   assert.throws(() => catalog.guard(catalog.models()[0]), /unknown/);
-  await catalog.prepare(local.tag.name, undefined, () => { loading.push(local.tag.name); });
+  assert.equal(await catalog.prepare(local.tag.name, undefined, {load: false, onLoad() { loading.push(local.tag.name); }}), false);
+  assert.deepEqual(calls.map(call => call.path), ['/api/ps']);
+  assert.equal(loading.length, 0);
+  assert.throws(() => catalog.guard(catalog.models()[0]), /unknown/);
+  calls.length = 0;
+  await catalog.prepare(local.tag.name, undefined, {onLoad() { loading.push(local.tag.name); }});
   assert.equal(catalog.models()[0].contextWindow, 65536);
   assert.deepEqual(loading, [local.tag.name]);
   assert.deepEqual(calls.map(call => call.path), ['/api/ps', '/api/generate', '/api/ps']);
@@ -206,7 +211,7 @@ test('selected-model preparation loads only that model with no prompt generation
   assert.throws(() => catalog.guard({...catalog.models()[0], contextWindow: 262144}), /65536/);
   calls.length = 0;
   loading.length = 0;
-  await catalog.prepare(local.tag.name, undefined, () => { loading.push(local.tag.name); });
+  assert.equal(await catalog.prepare(local.tag.name, undefined, {load: false, onLoad() { loading.push(local.tag.name); }}), true);
   assert.deepEqual(calls.map(call => call.path), ['/api/ps']);
   assert.deepEqual(loading, []);
 });
