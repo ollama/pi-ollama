@@ -1,5 +1,5 @@
 import type {ExtensionAPI, ExtensionContext, SessionStartEvent} from '@earendil-works/pi-coding-agent';
-import {buildSessionContext, getAgentDir, ModelRuntime, parseArgs, readStoredCredential, SettingsManager} from '@earendil-works/pi-coding-agent';
+import {buildSessionContext, getAgentDir, ModelRuntime, parseArgs, readStoredCredential} from '@earendil-works/pi-coding-agent';
 import {InMemoryCredentialStore, InMemoryModelsStore} from '@earendil-works/pi-ai';
 import {join} from 'node:path';
 import {Catalog, CLOUD_HOST, CLOUD_PREFIX, CLOUD_PROVIDER, DEFAULT_HOST, PROVIDER, cloudModelId, isCloud, serverURL} from './src/catalog.ts';
@@ -10,7 +10,6 @@ import {promptCloudKey} from './src/key-input.ts';
 import {migrateCloudCredential} from './src/auth-migration.ts';
 import {migrateCloudSettings} from './src/settings-migration.ts';
 import {hasCloudKey, launchDefaultSetup, launchFailure, wantsCloudMetadata} from './src/launch.ts';
-import {checkSettings, writeDefaultModel} from './src/default-model.ts';
 import {registerWebTools} from './src/web-tools.ts';
 
 export default async function ollama(pi: ExtensionAPI) {
@@ -61,8 +60,7 @@ export default async function ollama(pi: ExtensionAPI) {
   if (defaultSetup) pi.on('session_shutdown', (_, ctx) => saveDefaultFromSession(ctx));
 
   let preparing: Promise<void> | undefined;
-  async function prepareSelected(ctx: ExtensionContext) {
-    const selected = ctx.model;
+  async function prepareSelected(ctx: ExtensionContext, selected = ctx.model) {
     const source = selected?.provider === PROVIDER ? selected.id.startsWith(CLOUD_PREFIX) ? cloud : catalog : undefined;
     if (!source || !selected || preparing) return;
     let finish!: () => void;
@@ -101,17 +99,28 @@ export default async function ollama(pi: ExtensionAPI) {
       if (ctx.hasUI) ctx.ui.setStatus('ollama', undefined);
     }
   }
-  async function saveDefaultFromSession(ctx: ExtensionContext) {
+  async function saveDefaultFromSession(ctx: ExtensionContext, preparedModel?: ExtensionContext['model']) {
     // Pi records a picker choice in the transcript even when choosing the
     // current model, which does not emit model_select.
-    if (!defaultSetup?.chosenInSession(ctx)) return;
-    while (preparing) await preparing;
-    const failure = await prepareSelected(ctx);
-    if (failure) return;
-    try {
-      if (await defaultSetup.select(ctx.model, ctx.scopedModels) && ctx.mode === 'tui') ctx.ui.notify('Default model saved.', 'info');
-    } catch (error) {
-      if (ctx.mode === 'tui') ctx.ui.notify(error instanceof Error ? error.message : String(error), 'error');
+    if (!defaultSetup) return;
+    while (defaultSetup.waiting) {
+      while (preparing) await preparing;
+      const choice = defaultSetup.firstChoice(ctx);
+      if (!choice) return;
+      if (preparedModel?.provider !== choice.provider || preparedModel.id !== choice.id) {
+        const model = ctx.model?.provider === choice.provider && ctx.model.id === choice.id
+          ? ctx.model : ctx.modelRegistry.find(choice.provider, choice.id);
+        if (!model || await prepareSelected(ctx, model)) {
+          defaultSetup.rejectChoice(ctx, choice);
+          continue;
+        }
+      }
+      try {
+        if (await defaultSetup.select(choice, ctx.scopedModels) && ctx.mode === 'tui') ctx.ui.notify('Default model saved.', 'info');
+      } catch (error) {
+        if (ctx.mode === 'tui') ctx.ui.notify(error instanceof Error ? error.message : String(error), 'error');
+      }
+      return;
     }
   }
   async function startSession(event: SessionStartEvent, ctx: ExtensionContext) {
@@ -183,24 +192,15 @@ export default async function ollama(pi: ExtensionAPI) {
   });
   pi.on('model_select', async (event, ctx) => {
     // Startup restoration and context refreshes can also call pi.setModel().
-    const saveDefault = sessionReady && !preparing && ctx.mode === 'tui'
+    // Pi persists Ctrl+S itself. Only first-launch setup may save an Enter choice.
+    const firstSelection = defaultSetup?.waiting && sessionReady && !preparing && ctx.mode === 'tui'
       && (event.source === 'set' || event.source === 'cycle');
+    const selected = ctx.model;
     const failure = await prepareSelected(ctx);
     if (failure && ctx.mode === 'tui') ctx.ui.notify(failure.message, 'error');
-    const model = ctx.model;
-    if (!saveDefault || failure || !model || model.provider === 'unknown') return;
-    if (model.provider !== event.model.provider || model.id !== event.model.id) return;
-    try {
-      if (defaultSetup?.waiting && await defaultSetup.select(model, ctx.scopedModels)) {
-        ctx.ui.notify('Default model saved.', 'info');
-        return;
-      }
-      const settings = SettingsManager.create(ctx.cwd, getAgentDir(), {projectTrusted: false});
-      checkSettings(settings);
-      if (settings.getDefaultProvider() === model.provider && settings.getDefaultModel() === model.id) return;
-      await writeDefaultModel(settings, model, ctx.scopedModels);
-    } catch (error) {
-      ctx.ui.notify(error instanceof Error ? error.message : String(error), 'warning');
+    if (firstSelection) {
+      if (failure) defaultSetup.rejectChoice(ctx, selected);
+      await saveDefaultFromSession(ctx, failure ? undefined : selected);
     }
   });
   pi.on('before_agent_start', async (event, ctx) => {

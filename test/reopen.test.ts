@@ -139,8 +139,9 @@ test('Pi restores Ollama models when startup availability is still pending', {ti
       if (scenario.interactive) {
         const choice = runtime.getModel('ollama', 'fixture:latest')!;
         assert.equal(await pi.setModel(choice), true);
-        assert.deepEqual(JSON.parse(await readFile(join(root, 'settings.json'), 'utf8')),
-          {defaultProvider: 'ollama', defaultModel: choice.id, theme: 'light'});
+        assert.equal(selected.id, choice.id);
+        assert.equal(await readFile(join(root, 'settings.json'), 'utf8'), settings,
+          'A session model switch leaves the saved default intact');
       }
       assert.equal(await readFile(join(root, 'auth.json'), 'utf8'), auth);
     } finally {

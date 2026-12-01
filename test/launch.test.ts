@@ -137,15 +137,26 @@ test('first Launch saves one choice in Pi; defaults, explicit arguments and ordi
         assert.equal(await setup?.select(choice), setup ? false : undefined, 'Startup model refreshes must not save a default');
         arm?.();
         if (scenario === 'first choice') {
-          assert.equal(setup?.chosenInSession(ctx), false, 'Startup fallback is not a user choice');
+          assert.equal(setup?.firstChoice(ctx), undefined, 'Startup fallback is not a user choice');
           branch.push({...branch[0], id: 'user-choice'});
-          assert.equal(setup?.chosenInSession(ctx), true, 'A same-model picker selection is recorded in the session');
+          branch.push({...branch[0], id: 'later-choice', modelId: 'later:latest'});
+          assert.deepEqual(setup?.firstChoice(ctx), choice, 'A same-model picker choice comes before a later switch');
+          setup?.rejectChoice(ctx, ctx.model);
+          assert.deepEqual(setup?.firstChoice(ctx), {provider: 'ollama', id: 'later:latest'},
+            'A model that failed preparation cannot become the default on a later switch');
+          branch.pop();
+          branch.push({...branch[0], id: 'retry-choice'});
+          assert.deepEqual(setup?.firstChoice(ctx), choice, 'Selecting the failed model again retries it');
         }
         let expected = {...original};
         if (scenario === 'native save' || scenario === 'another process') {
           expected = {...original, defaultProvider: 'other', defaultModel: 'new-user-choice'};
           await writeFile(path, JSON.stringify(expected));
-          if (scenario === 'native save') live = {...expected};
+          if (scenario === 'native save') {
+            live = {...expected};
+            assert.equal(setup?.firstChoice(ctx), undefined);
+            assert.equal(setup?.waiting, false, 'A native save ends first-launch setup');
+          }
         }
         if (scenario === 'unrelated edit') {
           expected = {...original, theme: 'dark', packages: ['existing', 'new-package']};
@@ -163,7 +174,7 @@ test('first Launch saves one choice in Pi; defaults, explicit arguments and ordi
         if (shouldSave) expected = {...expected, defaultProvider: 'ollama', defaultModel: 'resolved:cloud'};
         if (scenario === 'scoped models') expected.enabledModels = ['other/keep', 'ollama/resolved:cloud'];
         assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), expected);
-        assert.equal(await setup?.select({provider: 'other', id: 'later-temporary-choice'}), setup ? false : undefined);
+        assert.equal(await setup?.select({provider: 'ollama', id: 'later:latest'}), setup ? false : undefined);
         assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), expected, 'Later model switches must stay temporary');
       } finally {
         if (beforeAgent === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = beforeAgent;

@@ -36,12 +36,32 @@ export function launchDefaultSetup(pi: ExtensionAPI, args: readonly string[] = p
   let started = false;
   let pending = false;
   let initialModelChange: string | undefined;
+  const rejectedChoices = new Set<string>();
   return {
     get waiting() { return pending; },
-    chosenInSession(ctx: ExtensionContext) {
-      const last = ctx.sessionManager.getBranch().slice().reverse().find(entry => entry.type === 'model_change');
-      return pending && last?.type === 'model_change' && last.id !== initialModelChange
-        && last.provider === ctx.model?.provider && last.modelId === ctx.model.id;
+    firstChoice(ctx: ExtensionContext) {
+      if (!pending) return;
+      const {defaultProvider, defaultModel} = pi.getSettings();
+      if (defaultProvider && defaultModel) {
+        pending = false;
+        return;
+      }
+      const branch = ctx.sessionManager.getBranch();
+      const start = branch.findIndex(entry => entry.id === initialModelChange);
+      if (initialModelChange !== undefined && start === -1) return;
+      for (const entry of branch.slice(start + 1)) {
+        if (entry.type === 'model_change' && entry.provider === PROVIDER && !rejectedChoices.has(entry.id)) {
+          return {provider: entry.provider, id: entry.modelId};
+        }
+      }
+    },
+    rejectChoice(ctx: ExtensionContext, model: {provider: string; id: string} | undefined) {
+      if (!pending || model?.provider !== PROVIDER) return;
+      for (const entry of ctx.sessionManager.getBranch()) {
+        if (entry.type === 'model_change' && entry.provider === model.provider && entry.modelId === model.id) {
+          rejectedChoices.add(entry.id);
+        }
+      }
     },
     start(ctx: ExtensionContext) {
       if (started) return;
@@ -61,7 +81,7 @@ export function launchDefaultSetup(pi: ExtensionAPI, args: readonly string[] = p
       };
     },
     async select(choice: {provider: string; id: string} | undefined, scopedModels: readonly ScopedModel[] = []) {
-      if (!pending || !choice || choice.provider === 'unknown') return false;
+      if (!pending || choice?.provider !== PROVIDER) return false;
       // Native Ctrl+S, or a default saved by another Pi process, takes precedence.
       const current = pi.getSettings();
       if (current.defaultProvider && current.defaultModel) { pending = false; return false; }
