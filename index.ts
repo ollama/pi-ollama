@@ -18,15 +18,18 @@ export default async function ollama(pi: ExtensionAPI) {
   const migratedCloudSettings = await migrateCloudSettings(getAgentDir());
   const storedServer = readStoredCredential(PROVIDER);
   const storedHost = storedServer?.type === 'api_key' ? storedServer.env?.OLLAMA_HOST : undefined;
-  const cloudConfigured = hasCloudKey();
+  // Pi normalizes both --offline and truthy PI_OFFLINE values before loading extensions.
+  const offline = process.env.PI_OFFLINE === '1';
+  const cloudConfigured = !offline && hasCloudKey();
   const serverHost = serverURL(process.env.OLLAMA_HOST || (typeof storedHost === 'string' ? storedHost : DEFAULT_HOST));
-  const catalog = new Catalog(serverHost);
-  const cloud = new Catalog(CLOUD_HOST, globalThis.fetch, true);
+  const catalog = new Catalog(serverHost, globalThis.fetch, false, offline);
+  const cloud = new Catalog(CLOUD_HOST, globalThis.fetch, true, offline);
   async function discover(source: Catalog, timeout: number) {
     try { await source.refresh(undefined, AbortSignal.timeout(timeout)); }
     catch (error) { source.discoveryError = error instanceof Error ? error : new Error(String(error)); }
   }
   await Promise.all([discover(catalog, cloudConfigured ? 1500 : 15000), (async () => {
+    if (offline) return;
     const serverSignedIn = await catalog.signedIn(undefined, cloudConfigured ? 1500 : 5000);
     if (cloudConfigured || serverSignedIn || wantsCloudMetadata(process.argv)) await discover(cloud, 15000);
     catalog.useCloudCatalog(serverSignedIn ? cloud : undefined);
@@ -70,6 +73,7 @@ export default async function ollama(pi: ExtensionAPI) {
       // The provider's request guard reports an invalid Cloud endpoint normally,
       // before a real API key could be sent to a different host.
       if (source.directCloud && host !== CLOUD_HOST) return;
+      if (!source.canDiscover(host)) return;
       if (host !== source.host || !source.entry(selected.id)) {
         await source.refresh(host, AbortSignal.timeout(15000));
       }
@@ -88,7 +92,7 @@ export default async function ollama(pi: ExtensionAPI) {
     } catch (error) {
       // The request guard retains this expected failure. Let it produce Pi's
       // normal request error instead of also reporting an extension stack.
-      if (error instanceof OllamaConnectionError && ctx.mode === 'tui' && !source.directCloud && hasCloudKey()) {
+      if (!offline && error instanceof OllamaConnectionError && ctx.mode === 'tui' && !source.directCloud && hasCloudKey()) {
         return new Error(explainError(error.message, source.host, undefined, {suggestCloudModel: true}), {cause: error});
       }
       if (error instanceof MissingModelError || error instanceof OllamaConnectionError) return error;
@@ -180,7 +184,7 @@ export default async function ollama(pi: ExtensionAPI) {
       const source = ctx.model?.id.startsWith(CLOUD_PREFIX) ? cloud : catalog;
       const notice = source.discoveryNotice();
       if (notice) ctx.ui.notify(notice, 'info');
-      if ((!ctx.model || ctx.model.provider === 'unknown') && catalog.discoveryError && !cloudConfigured) {
+      if (!offline && (!ctx.model || ctx.model.provider === 'unknown') && catalog.discoveryError && !cloudConfigured) {
         ctx.ui.notify('Use /login ollama to connect to Ollama Cloud.', 'info');
       }
     }
@@ -223,7 +227,7 @@ export default async function ollama(pi: ExtensionAPI) {
     const entry = source.entry(message.model);
     const errorMessage = source.directCloud ? explainCloudError(original)
       : explainError(original, source.host, entry && !isCloud(entry) ? message.model : undefined,
-        {suggestCloudModel: ctx.mode === 'tui' && hasCloudKey()});
+        {suggestCloudModel: !offline && ctx.mode === 'tui' && hasCloudKey()});
     if (errorMessage !== original) return {message: {...message, errorMessage}};
   });
 }

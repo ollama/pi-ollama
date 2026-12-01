@@ -76,7 +76,7 @@ export function ollamaProvider(server: Catalog, cloud: Catalog, hasSubmittedImag
       return models.filter(model => model.id.startsWith(CLOUD_PREFIX) ? configured : model.baseUrl !== unavailableEndpoint);
     },
     async refreshModels(context: RefreshModelsContext) {
-      if (!context.allowNetwork || context.signal.aborted) return;
+      if (server.offline || !context.allowNetwork || context.signal.aborted) return;
       const key = context.credential?.type === 'api_key' ? context.credential.key : undefined;
       const configured = !!((key && key !== 'ollama') || process.env.OLLAMA_API_KEY);
       const serverSignedIn = await server.signedIn(context.signal, configured ? 1500 : 5000);

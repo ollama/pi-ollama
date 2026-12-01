@@ -143,14 +143,21 @@ export class Catalog {
   private cloudCatalog?: Catalog;
   discoveryError?: Error;
 
-  constructor(host: string, private readonly request: Fetch = globalThis.fetch, readonly directCloud = false) {
+  constructor(host: string, private readonly request: Fetch = globalThis.fetch,
+    readonly directCloud = false, readonly offline = false) {
     this.host = serverURL(host);
   }
 
   get provider(): string { return PROVIDER; }
 
+  canDiscover(host = this.host): boolean {
+    if (!this.offline) return true;
+    const {hostname} = new URL(host);
+    return !this.directCloud && (hostname === 'localhost' || hostname === '[::1]' || /^127(?:\.\d+){3}$/.test(hostname));
+  }
+
   fork(host = this.host): Catalog {
-    const next = new Catalog(host, this.request, this.directCloud);
+    const next = new Catalog(host, this.request, this.directCloud, this.offline);
     if (next.host === this.host) {
       next.entries = this.entries;
       next.allocations = this.allocations;
@@ -189,6 +196,7 @@ export class Catalog {
     try {
       response = await this.request(`${this.host}${path}`, {
         ...(data === undefined ? {} : {method: 'POST', body: JSON.stringify(data), headers: {'Content-Type': 'application/json'}}),
+        ...(this.offline ? {redirect: 'error'} : {}),
         signal: AbortSignal.any(signals),
       });
     } catch (error) {
@@ -336,6 +344,7 @@ export class Catalog {
 
   async refresh(host = this.host, signal?: AbortSignal): Promise<void> {
     const target = serverURL(host);
+    if (!this.canDiscover(target)) return;
     if (target !== this.host) {
       this.host = target; this.entries = []; this.allocations = []; this.shows.clear(); this.unavailable = [];
       this.outputLimits = new Map();
@@ -347,9 +356,12 @@ export class Catalog {
     const [tags, allocationSnapshot, outputLimits] = await Promise.all([
       this.json<{models?: Tag[]}>('/api/tags', undefined, signal),
       this.directCloud ? undefined : this.readAllocations(signal),
-      this.directCloud ? new Map<string, number>() : this.readOutputLimits(signal),
+      // The server can fetch updated recommendations from Cloud.
+      this.directCloud || this.offline ? new Map<string, number>() : this.readOutputLimits(signal),
     ]);
-    const pending = [...(tags.models ?? [])];
+    // The server may forward /show for Cloud tags to ollama.com.
+    const pending = (tags.models ?? []).filter(tag => !this.offline
+      || !(tag.remote_host || tag.remote_model || /[:-]cloud$/i.test(tag.name)));
     const entries: Entry[] = [];
     const unavailable: SkippedModel[] = [];
     // Bound outstanding metadata requests without serializing the Cloud catalog
