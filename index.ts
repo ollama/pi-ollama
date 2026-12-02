@@ -56,7 +56,8 @@ export default async function ollama(pi: ExtensionAPI) {
   const defaultSetup = launchDefaultSetup(pi);
   if (defaultSetup) pi.on('input', async (_, ctx) => {
     await saveDefaultFromSession(ctx);
-    if (!defaultSetup.waiting) return;
+    if (!defaultSetup.waiting || offline && ctx.model?.provider === PROVIDER
+      && catalog.entry(ctx.model.id)) return;
     ctx.ui.notify('Use /model to choose your default model first.', 'info');
     return {action: 'handled'};
   });
@@ -174,6 +175,19 @@ export default async function ollama(pi: ExtensionAPI) {
       if (selected?.provider === PROVIDER) {
         const model = ctx.modelRegistry.find(PROVIDER, selected.id);
         if (model) await pi.setModel(model);
+      }
+    }
+    // Pi can fall back to another provider even when Ollama discovered local models.
+    // Select a model in this session before arming the first-choice save handler.
+    if (offline && defaultSetup && freshStartup && ctx.mode === 'tui' && !modelOverride
+      && (ctx.model?.provider !== PROVIDER || ctx.model.id.startsWith(CLOUD_PREFIX))) {
+      const localModels = new Set(catalog.models().map(model => model.id));
+      if (localModels.size) {
+        await ctx.modelRegistry.refresh({providers: [PROVIDER], allowNetwork: false});
+        const candidate = ctx.modelRegistry.getAvailable().find(model => model.provider === PROVIDER
+          && localModels.has(model.id) && (!scope.length || scope.some(({model: scoped}) =>
+            scoped.provider === PROVIDER && scoped.id === model.id)));
+        if (candidate) await pi.setModel(candidate);
       }
     }
     if (ctx.mode !== 'tui' && ctx.model?.provider === PROVIDER && ctx.model.id.startsWith(CLOUD_PREFIX) && !hasCloudKey()) {

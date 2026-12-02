@@ -32,6 +32,12 @@ test('Pi restores Ollama models when startup availability is still pending', {ti
     {name: 'new session uses the saved Ollama default', id: 'fixture:cloud', thinking: 'low', args: ['--thinking', 'low'], fresh: true},
     {name: 'new session restores a migrated Launch default from Pi’s stale settings', id: 'fixture:latest', thinking: 'off', args: [], fresh: true, launchAlias: true},
     {name: 'new session respects the model scope', id: 'fixture:cloud', thinking: 'off', args: ['--models', 'other/keep'], fresh: true, scoped: true, skip: true},
+    {name: 'offline launch selects a local model over another provider default', id: 'fixture:latest',
+      thinking: 'off', args: [], fresh: true, interactive: true, offline: true, launch: true},
+    {name: 'offline launch respects an explicit model', id: 'fixture:latest', thinking: 'off',
+      args: ['--model', 'other/keep'], fresh: true, interactive: true, offline: true, launch: true, skip: true},
+    {name: 'standalone offline Pi keeps its default', id: 'fixture:latest', thinking: 'off',
+      args: [], fresh: true, interactive: true, offline: true, skip: true},
   ]) await t.test(scenario.name, async () => {
     const root = await mkdtemp(join(tmpdir(), 'pi-reopen-'));
     const previousEnv = {...process.env};
@@ -45,12 +51,14 @@ test('Pi restores Ollama models when startup availability is still pending', {ti
     let thinking: ReturnType<ExtensionAPI['getThinkingLevel']> = 'off';
     const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => Promise<unknown>>();
     process.env.PI_CODING_AGENT_DIR = root;
-    process.env.OLLAMA_HOST = 'http://server.example.test';
+    process.env.OLLAMA_HOST = scenario.offline ? 'http://127.0.0.1:11434' : 'http://server.example.test';
     delete process.env.OLLAMA_API_KEY;
-    delete process.env.OLLAMA_LAUNCH_PI;
+    if (scenario.launch) process.env.OLLAMA_LAUNCH_PI = '1'; else delete process.env.OLLAMA_LAUNCH_PI;
+    if (scenario.offline) process.env.PI_OFFLINE = '1'; else delete process.env.PI_OFFLINE;
     process.argv = [process.execPath, 'pi', ...(scenario.fresh ? [] : ['--continue']), ...scenario.args];
-    const defaults = {defaultProvider: scenario.fresh ? 'ollama' : 'other',
-      defaultModel: scenario.launchAlias ? 'fixture' : scenario.fresh ? scenario.id : 'keep', theme: 'light'};
+    const ollamaDefault = scenario.fresh && !scenario.offline;
+    const defaults = {defaultProvider: ollamaDefault ? 'ollama' : 'other',
+      defaultModel: scenario.launchAlias ? 'fixture' : ollamaDefault ? scenario.id : 'keep', theme: 'light'};
     const settings = JSON.stringify(defaults);
     const auth = JSON.stringify(scenario.id.startsWith('cloud/') ? {ollama: {type: 'api_key', key: 'fixture-cloud-key'}} : {});
     const timestamp = new Date().toISOString();
@@ -147,7 +155,7 @@ test('Pi restores Ollama models when startup availability is still pending', {ti
       } else {
         assert.equal(savedSettings, settings);
       }
-      if (scenario.interactive) {
+      if (scenario.interactive && !scenario.skip) {
         const choice = runtime.getModel('ollama', 'fixture:latest')!;
         assert.equal(await pi.setModel(choice), true);
         assert.equal(selected.id, choice.id);
@@ -161,7 +169,7 @@ test('Pi restores Ollama models when startup availability is still pending', {ti
       ModelConfig.load = originalLoad;
       globalThis.fetch = originalFetch;
       process.argv = originalArgv;
-      for (const name of ['PI_CODING_AGENT_DIR', 'OLLAMA_HOST', 'OLLAMA_API_KEY', 'OLLAMA_LAUNCH_PI']) {
+      for (const name of ['PI_CODING_AGENT_DIR', 'OLLAMA_HOST', 'OLLAMA_API_KEY', 'OLLAMA_LAUNCH_PI', 'PI_OFFLINE']) {
         if (previousEnv[name] === undefined) delete process.env[name]; else process.env[name] = previousEnv[name];
       }
       await rm(root, {recursive: true, force: true, maxRetries: 3});
