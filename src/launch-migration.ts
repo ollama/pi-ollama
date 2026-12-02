@@ -1,12 +1,33 @@
+import {SettingsManager} from '@earendil-works/pi-coding-agent';
 import {randomUUID} from 'node:crypto';
 import {readFile, rename, stat, unlink, writeFile} from 'node:fs/promises';
-import {join} from 'node:path';
-import {CLOUD_HOST, serverURL} from './catalog.ts';
+import {basename, join} from 'node:path';
+import {CLOUD_HOST, PROVIDER, serverURL} from './catalog.ts';
 import {rememberServerHost} from './auth-migration.ts';
+import {checkSettings} from './default-model.ts';
 
-function managed(model: unknown): boolean {
+function managed(model: unknown): model is {id: string; _launch: true} {
   return !!model && typeof model === 'object' && '_launch' in model && model._launch === true
     && 'id' in model && typeof model.id === 'string';
+}
+
+type DefaultMigration = {previous: string; current: string};
+
+async function migrateLaunchDefault(agentDir: string, models: unknown[]): Promise<DefaultMigration | undefined> {
+  const settings = SettingsManager.create(process.cwd(), agentDir, {projectTrusted: false});
+  const {defaultProvider, defaultModel: id} = settings.getGlobalSettings();
+  if (defaultProvider !== PROVIDER || typeof id !== 'string' || !id || basename(id).includes(':')) return;
+  const matching = models.filter(model => model && typeof model === 'object' && 'id' in model && model.id === id);
+  if (!matching.length || !matching.every(managed)) return;
+
+  checkSettings(settings);
+  // An untagged Ollama name refers to the latest tag. The marker proves
+  // this was a Launch alias rather than an exact, manually configured Pi ID.
+  const current = `${id}:latest`;
+  settings.setDefaultModelAndProvider(PROVIDER, current);
+  await settings.flush();
+  checkSettings(settings);
+  return {previous: id, current};
 }
 
 async function backup(path: string, original: string): Promise<void> {
@@ -17,7 +38,7 @@ async function backup(path: string, original: string): Promise<void> {
 }
 
 /** Retire Launch defaults without losing manual models or their server connection. */
-export async function migrateLaunchModels(agentDir: string): Promise<boolean> {
+export async function migrateLaunchModels(agentDir: string): Promise<false | {defaultModel?: DefaultMigration}> {
   const path = join(agentDir, 'models.json');
   let original: string;
   try { original = await readFile(path, 'utf8'); }
@@ -77,10 +98,16 @@ export async function migrateLaunchModels(agentDir: string): Promise<boolean> {
     provider.compat = {};
   }
   const temporary = `${path}.${randomUUID()}.tmp`;
+  let defaultModel: DefaultMigration | undefined;
   try {
     const mode = (await stat(path)).mode & 0o777;
     await writeFile(temporary, JSON.stringify(config, null, 2) + '\n', {flag: 'wx', mode});
     if (await readFile(path, 'utf8') !== original) {
+      throw new Error('models.json changed while migrating Launch models. Run /reload to try again.');
+    }
+    // Save the canonical default before retiring the entry that identifies it.
+    if (hasManaged) defaultModel = await migrateLaunchDefault(agentDir, models);
+    if (defaultModel && await readFile(path, 'utf8') !== original) {
       throw new Error('models.json changed while migrating Launch models. Run /reload to try again.');
     }
     await rename(temporary, path);
@@ -89,5 +116,5 @@ export async function migrateLaunchModels(agentDir: string): Promise<boolean> {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     });
   }
-  return true;
+  return {defaultModel};
 }

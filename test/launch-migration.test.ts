@@ -8,7 +8,7 @@ import {ModelRuntime} from '@earendil-works/pi-coding-agent';
 import {Catalog} from '../src/catalog.ts';
 import {ollamaProvider} from '../src/provider.ts';
 
-test('Launch model metadata is backed up while manual models, overrides, auth, and defaults survive', async () => {
+test('Launch metadata is backed up and only the managed untagged default is updated', async () => {
   const root = await mkdtemp(join(tmpdir(), 'pi-launch-migration-'));
   try {
     const manual = {id: 'manual', contextWindow: 8192, maxTokens: 512};
@@ -19,12 +19,13 @@ test('Launch model metadata is backed up while manual models, overrides, auth, a
       other: {baseUrl: 'http://localhost:1/v1', models: [{id: 'keep'}]},
     }};
     const original = JSON.stringify(config);
-    const settings = JSON.stringify({defaultProvider: 'ollama', defaultModel: 'generated', packages: ['keep-package']});
+    const settings = {defaultProvider: 'ollama', defaultModel: 'generated', packages: ['keep-package'],
+      theme: 'light', enabledModels: ['other/*', 'ollama/*']};
     const auth = {ollama: {type: 'api_key', key: 'fixture-cloud-key'}, other: {type: 'api_key', key: 'fixture-other-key'}};
     await writeFile(join(root, 'models.json'), original);
-    await writeFile(join(root, 'settings.json'), settings);
+    await writeFile(join(root, 'settings.json'), JSON.stringify(settings));
     await writeFile(join(root, 'auth.json'), JSON.stringify(auth), {mode: 0o600});
-    assert.equal(await migrateLaunchModels(root), true);
+    assert.deepEqual(await migrateLaunchModels(root), {defaultModel: {previous: 'generated', current: 'generated:latest'}});
     const migrated = JSON.parse(await readFile(join(root, 'models.json'), 'utf8'));
     const expected = structuredClone(config) as any;
     delete expected.providers.ollama.baseUrl;
@@ -33,7 +34,7 @@ test('Launch model metadata is backed up while manual models, overrides, auth, a
     assert.deepEqual(JSON.parse(await readFile(join(root, 'auth.json'), 'utf8')), {...auth,
       ollama: {...auth.ollama, env: {OLLAMA_HOST: 'http://localhost:11434'}},
     });
-    assert.equal(await readFile(join(root, 'settings.json'), 'utf8'), settings);
+    assert.deepEqual(JSON.parse(await readFile(join(root, 'settings.json'), 'utf8')), {...settings, defaultModel: 'generated:latest'});
     assert.equal(await readFile(join(root, 'models.json.pre-ollama-plugin.bak'), 'utf8'), original);
     // Windows uses ACLs rather than POSIX file permissions.
     if (process.platform !== 'win32') assert.equal((await stat(join(root, 'models.json.pre-ollama-plugin.bak'))).mode & 0o777, 0o600);
@@ -61,7 +62,7 @@ test('fresh and previously migrated Launch defaults no longer override Cloud URL
       }
       await writeFile(join(root, 'models.json'), before);
       await writeFile(join(root, 'auth.json'), JSON.stringify({ollama: {type: 'api_key', key: 'fixture-cloud-key'}}), {mode: 0o600});
-      assert.equal(await migrateLaunchModels(root), true);
+      assert.ok(await migrateLaunchModels(root));
       assert.deepEqual(JSON.parse(await readFile(join(root, 'models.json'), 'utf8')), {providers: {}});
       const host = JSON.parse(await readFile(join(root, 'auth.json'), 'utf8')).ollama.env.OLLAMA_HOST;
       assert.equal(host, 'http://server.example.test:11434/prefix');
@@ -96,7 +97,10 @@ test('manual endpoints and explicit model addresses survive even with an old Lau
     const generated = JSON.parse(manual);
     generated.providers.ollama.models.push({id: 'generated', _launch: true});
     await writeFile(join(root, 'models.json'), JSON.stringify(generated));
-    await migrateLaunchModels(root);
+    const settings = JSON.stringify({defaultProvider: 'ollama', defaultModel: 'manual', theme: 'light'});
+    await writeFile(join(root, 'settings.json'), settings);
+    assert.ok(await migrateLaunchModels(root));
+    assert.equal(await readFile(join(root, 'settings.json'), 'utf8'), settings);
     const kept = JSON.parse(await readFile(join(root, 'models.json'), 'utf8')).providers.ollama;
     assert.equal(kept.models[0].baseUrl, 'http://explicit.example.test/v1');
     assert.equal(kept.apiKey, 'fixture-custom-key');
@@ -112,7 +116,7 @@ test('regenerated Launch definitions are removed without overwriting the first b
     await writeFile(join(root, 'models.json'), JSON.stringify({providers: {ollama: {models: [
       {id: 'second', _launch: true}, {id: 'manual', _launch: false},
     ]}}}));
-    assert.equal(await migrateLaunchModels(root), true);
+    assert.ok(await migrateLaunchModels(root));
     assert.deepEqual(JSON.parse(await readFile(join(root, 'models.json'), 'utf8')).providers.ollama.models,
       [{id: 'manual', _launch: false}]);
     assert.equal(await readFile(join(root, 'models.json.pre-ollama-plugin.bak'), 'utf8'), first);

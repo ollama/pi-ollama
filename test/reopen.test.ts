@@ -30,6 +30,7 @@ test('Pi restores Ollama models when startup availability is still pending', {ti
     {name: 'explicit model stays selected', id: 'fixture:latest', thinking: 'off', args: ['--model', 'other/keep'], skip: true},
     {name: 'another provider conversation stays selected', id: 'fixture:latest', thinking: 'off', args: [], skip: true, other: true},
     {name: 'new session uses the saved Ollama default', id: 'fixture:cloud', thinking: 'low', args: ['--thinking', 'low'], fresh: true},
+    {name: 'new session restores a migrated Launch default from Pi’s stale settings', id: 'fixture:latest', thinking: 'off', args: [], fresh: true, launchAlias: true},
     {name: 'new session respects the model scope', id: 'fixture:cloud', thinking: 'off', args: ['--models', 'other/keep'], fresh: true, scoped: true, skip: true},
   ]) await t.test(scenario.name, async () => {
     const root = await mkdtemp(join(tmpdir(), 'pi-reopen-'));
@@ -49,7 +50,7 @@ test('Pi restores Ollama models when startup availability is still pending', {ti
     delete process.env.OLLAMA_LAUNCH_PI;
     process.argv = [process.execPath, 'pi', ...(scenario.fresh ? [] : ['--continue']), ...scenario.args];
     const defaults = {defaultProvider: scenario.fresh ? 'ollama' : 'other',
-      defaultModel: scenario.fresh ? scenario.id : 'keep', theme: 'light'};
+      defaultModel: scenario.launchAlias ? 'fixture' : scenario.fresh ? scenario.id : 'keep', theme: 'light'};
     const settings = JSON.stringify(defaults);
     const auth = JSON.stringify(scenario.id.startsWith('cloud/') ? {ollama: {type: 'api_key', key: 'fixture-cloud-key'}} : {});
     const timestamp = new Date().toISOString();
@@ -100,6 +101,11 @@ test('Pi restores Ollama models when startup availability is still pending', {ti
     } as unknown as ExtensionAPI;
     try {
       await writeFile(join(root, 'settings.json'), settings);
+      if (scenario.launchAlias) {
+        await writeFile(join(root, 'models.json'), JSON.stringify({providers: {ollama: {
+          models: [{id: 'fixture', _launch: true}],
+        }}}));
+      }
       await writeFile(join(root, 'auth.json'), auth, {mode: 0o600});
       await ollama(pi);
       const credentials = new InMemoryCredentialStore();
@@ -135,7 +141,12 @@ test('Pi restores Ollama models when startup availability is still pending', {ti
         assert.equal(thinking, scenario.thinking);
         assert.equal(runtime.hasConfiguredAuth('ollama'), true);
       }
-      assert.equal(await readFile(join(root, 'settings.json'), 'utf8'), settings);
+      const savedSettings = await readFile(join(root, 'settings.json'), 'utf8');
+      if (scenario.launchAlias) {
+        assert.deepEqual(JSON.parse(savedSettings), {...defaults, defaultModel: scenario.id});
+      } else {
+        assert.equal(savedSettings, settings);
+      }
       if (scenario.interactive) {
         const choice = runtime.getModel('ollama', 'fixture:latest')!;
         assert.equal(await pi.setModel(choice), true);

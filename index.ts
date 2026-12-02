@@ -142,7 +142,11 @@ export default async function ollama(pi: ExtensionAPI) {
     let saved = session.model;
     if (freshStartup) {
       const {defaultProvider, defaultModel} = pi.getSettings();
-      saved = defaultProvider && defaultModel ? {provider: defaultProvider, modelId: defaultModel} : null;
+      const migration = migratedLaunchModels ? migratedLaunchModels.defaultModel : undefined;
+      // Pi may still hold settings loaded before the extension migrated the alias.
+      const id = defaultProvider === PROVIDER && migration && defaultModel === migration.previous
+        ? migration.current : defaultModel;
+      saved = defaultProvider && id ? {provider: defaultProvider, modelId: id} : null;
     }
     const selection = freshStartup ? undefined : branch.find(entry => entry.type === 'model_change');
     const virtualSelection = selection && ctx.modelRegistry.find(selection.provider, selection.modelId)?.api === 'virtual';
