@@ -6,6 +6,23 @@ export const CLOUD_PROVIDER = 'ollama-cloud';
 export const CLOUD_HOST = 'https://ollama.com';
 export const CLOUD_PREFIX = 'cloud/';
 export function cloudModelId(id: string): string { return CLOUD_PREFIX + id; }
+export function runCloudId(id: string): string {
+  const native = id.replace(/^cloud\//, '').replace(/:cloud$/i, '').replace(/(:[^/:]+)-cloud$/i, '$1');
+  return native.replace(/:latest$/, '') + ':cloud';
+}
+
+export function runModelId(id: string): string {
+  if (id.endsWith(':local')) return id.replace(/:latest:local$/, ':local');
+  if (id.startsWith(CLOUD_PREFIX) || /:cloud$|:[^/:]+-cloud$/i.test(id)) return runCloudId(id);
+  if (process.env.OLLAMA_TASK_SOURCE_LABELS === 'true' && !id.includes('*')) {
+    return id.replace(/:local$/i, '').replace(/:latest$/, '') + ':local';
+  }
+  return id;
+}
+
+export function isDirectCloudModel(model: {id: string; baseUrl: string}): boolean {
+  return model.id.startsWith(CLOUD_PREFIX) && !model.id.endsWith(':local') || model.id.endsWith(':cloud') && serverURL(model.baseUrl) === CLOUD_HOST;
+}
 export const DEFAULT_HOST = 'http://127.0.0.1:11434';
 export const DEFAULT_OUTPUT_TOKENS = 65536;
 const LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
@@ -34,7 +51,7 @@ export interface Entry {tag: Tag; show: Show}
 export type Fetch = typeof globalThis.fetch;
 interface SkippedModel {id: string; reason: string}
 interface AllocationSnapshot {models: Allocation[]; revision: number}
-interface ConfiguredContext {host: string; name: string; digest: string; length: number}
+interface ConfiguredContext {host: string; name: string; digest?: string; length: number}
 
 export function serverURL(value = DEFAULT_HOST): string {
   const url = new URL(value.includes('://') ? value : `http://${value}`);
@@ -105,7 +122,6 @@ export function modelFrom(entry: Entry, host: string, allocation?: Allocation, p
   const vision = capabilities.includes('vision');
   return {
     id: entry.tag.name,
-    // Pi renders the model ID separately, so keep the extra picker label compact.
     name: `${isCloud(entry) ? 'Cloud' : 'local'} · ${vision ? 'Vision' : 'Text only'}`,
     provider,
     api: 'openai-completions',
@@ -114,10 +130,7 @@ export function modelFrom(entry: Entry, host: string, allocation?: Allocation, p
     reasoning: Object.values(map ?? {}).some(value => typeof value === 'string' && value !== 'none'),
     thinkingLevelMap: map,
     contextWindow,
-    // Default request budget, reduced by a published model output limit.
-    // Pi budgets context separately; models.json overrides retain precedence.
     maxTokens: Math.min(DEFAULT_OUTPUT_TOKENS, outputLimit),
-    // Provider compatibility, not a replacement for Pi's budgeting/compaction.
     compat: {maxTokensField: 'max_tokens', supportsStore: false},
     cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0},
   };
@@ -131,6 +144,7 @@ export class OllamaHTTPError extends Error {
 
 export class Catalog {
   host: string;
+  private selected?: Entry;
   private entries: Entry[] = [];
   private allocations: Allocation[] = [];
   private outputLimits = new Map<string, number>();
@@ -144,9 +158,12 @@ export class Catalog {
   discoveryError?: Error;
 
   constructor(host: string, private readonly request: Fetch = globalThis.fetch,
-    readonly directCloud = false, readonly offline = false, readonly cloudDiscoveryDisabled = offline) {
+    readonly directCloud = false, readonly offline = false, readonly session: 'standalone' | 'run' = 'standalone',
+    readonly cloudDiscoveryDisabled = offline) {
     this.host = serverURL(host);
   }
+
+  get runSession(): boolean { return this.session === 'run'; }
 
   get provider(): string { return PROVIDER; }
 
@@ -158,9 +175,10 @@ export class Catalog {
   }
 
   fork(host = this.host): Catalog {
-    const next = new Catalog(host, this.request, this.directCloud, this.offline, this.cloudDiscoveryDisabled);
+    const next = new Catalog(host, this.request, this.directCloud, this.offline, this.session, this.cloudDiscoveryDisabled);
     if (next.host === this.host) {
       next.entries = this.entries;
+      next.selected = this.selected;
       next.allocations = this.allocations;
       next.outputLimits = this.outputLimits;
       next.allocationRevision = this.allocationRevision;
@@ -177,6 +195,7 @@ export class Catalog {
       this.preparationErrors.clear();
       this.cloudCatalog = undefined;
       this.configuredContext = undefined;
+      this.selected = undefined;
     }
     this.host = next.host;
     this.entries = next.entries;
@@ -233,23 +252,40 @@ export class Catalog {
     this.cloudCatalog = cloud;
   }
 
+  clearSelection(): void { this.selected = undefined; }
+
+  get signedInServer(): boolean { return this.cloudCatalog !== undefined; }
+
+  private runId(tag: Tag): string {
+    if (this.directCloud || tag.remote_host || tag.remote_model || /[:-]cloud$/i.test(tag.name)) return runCloudId(tag.name);
+    return runModelId(tag.name.startsWith(CLOUD_PREFIX) ? tag.name + ':local' : tag.name);
+  }
+
   private modelEntries(): Entry[] {
-    if (!this.cloudCatalog) return this.entries;
-    const installed = new Set(this.entries.map(entry => entry.tag.name));
-    // Explicit :cloud requests are forwarded by Ollama without a local manifest.
-    const remote = this.cloudCatalog.entries.map(entry => ({
-      tag: {...entry.tag, name: `${entry.tag.name}:cloud`, remote_host: CLOUD_HOST, remote_model: entry.tag.name},
-      show: entry.show,
-    })).filter(entry => !installed.has(entry.tag.name));
-    return [...this.entries, ...remote].sort((a, b) => a.tag.name.localeCompare(b.tag.name));
+    let entries = this.entries;
+    if (this.cloudCatalog) {
+      const installed = new Set(entries.map(({tag}) => this.runSession ? this.runId(tag) : tag.name));
+      // The daemon forwards explicit :cloud requests without a local manifest.
+      const remote = this.cloudCatalog.entries.map(({tag, show}) => ({
+        tag: {...tag, name: this.runSession ? runCloudId(tag.name) : tag.name + ':cloud', remote_host: CLOUD_HOST, remote_model: tag.name}, show,
+      })).filter(({tag}) => !installed.has(tag.name));
+      entries = [...entries, ...remote].sort((a, b) => a.tag.name.localeCompare(b.tag.name));
+    }
+    const selected = this.selected;
+    return selected ? entries.map(e => e.tag.name === selected.tag.name && e.tag.digest === selected.tag.digest ? selected : e) : entries;
   }
 
   models(): Model<'openai-completions'>[] {
     return this.modelEntries().flatMap(entry => {
-      const model = modelFrom(entry, this.host, this.findAllocation(entry), this.provider, this.outputLimits.get(entry.tag.name));
+      const allocation = this.findAllocation(entry);
+      const context = this.runSession && (allocation?.context_length || entry.tag.details?.context_length);
+      const info = context && !advertisedContext(entry.show)
+        ? {...entry, show: {...entry.show, model_info: {'model.context_length': context}}} : entry;
+      const model = modelFrom(info, this.host, allocation, this.provider, this.outputLimits.get(entry.tag.name));
       if (!model) return [];
       const configured = this.contextFromModelfile(entry);
       if (configured) model.contextWindow = Math.min(model.contextWindow, configured);
+      if (this.runSession) return [{...model, id: this.runId(entry.tag)}];
       return [{...model, id: this.directCloud ? cloudModelId(model.id) : model.id,
         name: !this.directCloud && isCloud(entry) ? model.name.replace('Cloud', 'Cloud via server') : model.name}];
     });
@@ -260,8 +296,6 @@ export class Catalog {
     const listed = new Set(models.map(model => this.directCloud ? model.id.slice(CLOUD_PREFIX.length) : model.id));
     const skipped = [...this.unavailable, ...this.modelEntries()
       .filter(entry => !listed.has(entry.tag.name))
-      // An explicit non-chat capability is an expected omission from Pi's picker.
-      // Missing capabilities still indicate incomplete metadata and need a notice.
       .filter(entry => !entry.show.capabilities?.length || entry.show.capabilities.includes('completion'))
       .map(entry => ({id: entry.tag.name, reason: advertisedContext(entry.show)
         ? 'no chat capability reported' : 'missing model metadata'}))]
@@ -272,6 +306,10 @@ export class Catalog {
   }
 
   entry(id: string): Entry | undefined {
+    if (this.runSession) {
+      const entries = this.modelEntries();
+      return entries.find(e => e.tag.name === id) ?? entries.find(e => this.runId(e.tag) === runModelId(id));
+    }
     const native = this.directCloud && id.startsWith(CLOUD_PREFIX) ? id.slice(CLOUD_PREFIX.length) : id;
     return this.modelEntries().find(item => item.tag.name === native);
   }
@@ -353,6 +391,23 @@ export class Catalog {
       this.allocationRevision = 0; this.allocationClock = {value: 0};
       this.preparationErrors.clear();
       this.configuredContext = undefined;
+      this.selected = undefined;
+    }
+    if (this.runSession) {
+      const [tags, outputLimits] = await Promise.all([
+        this.json<{models?: Tag[]}>('/api/tags', undefined, signal),
+        this.directCloud || this.cloudDiscoveryDisabled ? new Map<string, number>() : this.readOutputLimits(signal),
+      ]);
+      signal?.throwIfAborted();
+      this.entries = (tags.models ?? []).filter(tag => !this.cloudDiscoveryDisabled
+        || !(tag.remote_host || tag.remote_model || /[:-]cloud$/i.test(tag.name))).map(tag => ({
+        tag: this.directCloud ? {...tag, remote_host: this.host} : tag,
+        show: {capabilities: tag.capabilities?.length ? tag.capabilities : ['completion'],
+          model_info: {'model.context_length': tag.details?.context_length || 1}},
+      })).sort((a, b) => a.tag.name.localeCompare(b.tag.name));
+      this.outputLimits = outputLimits;
+      this.discoveryError = undefined;
+      return;
     }
     const [tags, allocationSnapshot, outputLimits] = await Promise.all([
       this.json<{models?: Tag[]}>('/api/tags', undefined, signal),
@@ -413,23 +468,47 @@ export class Catalog {
   }
 
   private async prepareModel(id: string, signal?: AbortSignal, onLoad?: () => void): Promise<void> {
-    const entry = this.entry(id);
+    let entry = this.entry(id);
     if (!entry) {
       // Known Cloud aliases and installed entries with unavailable metadata
       // need model selection guidance, rather than a local download hint.
       const local = !this.directCloud && !/(?:[:\-]cloud)$/i.test(id) && !this.unavailable.some(model => model.id === id);
       throw new MissingModelError(id, this.host, local);
     }
+    if (this.runSession) {
+      if (entry === this.selected) return;
+      this.selected = undefined;
+      this.configuredContext = undefined;
+      const {tag} = entry;
+      const host = this.host;
+      const show = await this.json<Show>('/api/show', {model: tag.name}, signal);
+      const current = this.entry(id);
+      if (this.host !== host || !current || current.tag.digest !== tag.digest) {
+        throw new Error(`Ollama model "${id}" changed during selection. Select it again.`);
+      }
+      if (!show.capabilities?.includes('completion')) throw new Error(`${id} is not a chat model.`);
+      entry = {tag, show};
+      if (isCloud(entry) || /[:-]cloud$/i.test(tag.name)) {
+        if (!advertisedContext(show) && !tag.details?.context_length) throw new Error(`Ollama did not report the context length for "${id}".`);
+        this.selected = entry;
+        return;
+      }
+    }
     if (isCloud(entry)) return;
     this.configuredContext = undefined;
     this.applyAllocations(await this.readAllocations(signal));
     if (!this.allocation(id)) {
-      this.configuredContext = await this.readConfiguredContext(entry, signal);
-      if (this.contextFromModelfile(entry) || this.allocation(id)) return;
+      const length = this.runSession && modelfileContext(entry.show);
+      this.configuredContext = length ? {host: this.host, name: entry.tag.name, digest: entry.tag.digest, length}
+        : this.runSession ? undefined : await this.readConfiguredContext(entry, signal);
+      if (this.contextFromModelfile(entry) || this.allocation(id)) {
+        if (this.runSession) this.selected = entry;
+        return;
+      }
       // Empty prompt loads only the selected installed model. Never pull models or generate text.
       onLoad?.();
       try {
-        await this.json('/api/generate', {model: id, prompt: '', stream: false}, signal, 60000);
+        await this.json('/api/generate', {model: entry.tag.name, prompt: '', stream: false}, signal, 60000);
       } catch (error) {
         if (error instanceof OllamaHTTPError && error.status === 404) throw new MissingModelError(id, this.host, true);
         throw error;
@@ -437,6 +516,7 @@ export class Catalog {
       this.applyAllocations(await this.readAllocations(signal));
     }
     if (!this.allocation(id)) throw new Error(`Ollama did not report an active context for "${id}". Check ollama ps before retrying.`);
+    if (this.runSession) this.selected = entry;
   }
 
   guard(model: Model<Api>): void {
@@ -444,7 +524,8 @@ export class Catalog {
     if (preparationError) throw preparationError;
     const entry = this.entry(model.id);
     if (!entry) throw new Error(`Ollama model "${model.id}" is unavailable. Use /model to choose an available model.`);
-    if (isCloud(entry)) return;
+    if (this.runSession && entry !== this.selected) throw new Error(`Select "${model.id}" to load its Ollama model details.`);
+    if (isCloud(entry) || this.runSession && /[:-]cloud$/i.test(entry.tag.name)) return;
     const actual = this.allocation(model.id);
     const context = actual ?? this.contextFromModelfile(entry);
     if (!context) throw new Error(`The active context for "${model.id}" is unknown. Check Ollama is running, then select the model again.`);
@@ -453,4 +534,16 @@ export class Catalog {
       throw new Error(`Pi is configured for ${model.contextWindow} context tokens, but ${limit}. Set the model's contextWindow to ${context}, or increase Ollama's allocation and select it again.`);
     }
   }
+}
+
+export function catalogModels(server: Catalog, cloud: Catalog, hasKey: boolean): Model<'openai-completions'>[] {
+  if (!server.runSession) return [...cloud.models(), ...server.models()];
+  const merged = new Map<string, Model<'openai-completions'>>();
+  const serverFirst = !hasKey || server.signedInServer && !(server.discoveryError instanceof OllamaConnectionError);
+  for (const source of serverFirst ? [server, cloud] : [cloud, server]) {
+    for (const model of source.models()) {
+      if (!merged.has(model.id)) merged.set(model.id, model);
+    }
+  }
+  return [...merged.values()];
 }

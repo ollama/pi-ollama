@@ -16,9 +16,7 @@ function deferred() {
 }
 
 test('Pi restores Ollama models when startup availability is still pending', {timeout: 15000}, async t => {
-  // Pi 1.5.2 starts an automatic refresh at provider registration, then awaits
-  // another refresh. Reordered filesystem completions on Windows can let the
-  // awaited pass return before the newer pass publishes an auth snapshot.
+  // Simulate the overlapping auth refreshes observed on Windows.
   const {ModelConfig} = await import(new URL('./core/model-config.js', import.meta.resolve('@earendil-works/pi-coding-agent')).href) as {
     ModelConfig: {load(path?: string): Promise<unknown>};
   };

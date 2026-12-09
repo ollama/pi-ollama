@@ -2,7 +2,7 @@ import type {ProviderAuth, ProviderAuthInteraction} from '@earendil-works/pi-ai'
 import {CLOUD_HOST, type Fetch} from './catalog.ts';
 
 /** Read account state; never include account responses or credentials in errors. */
-export async function account(host: string, signal: AbortSignal, key: string, request: Fetch = globalThis.fetch): Promise<void> {
+export async function signedIn(host: string, signal: AbortSignal, key: string, request: Fetch = globalThis.fetch): Promise<boolean> {
   let response: Response;
   try {
     response = await request(`${host}/api/me`, {
@@ -13,16 +13,17 @@ export async function account(host: string, signal: AbortSignal, key: string, re
     });
   } catch (error) {
     if (signal.aborted) throw error;
-    throw new Error('Cannot reach Ollama Cloud. Check your connection and try again.');
+    throw new Error(key ? 'Cannot reach Ollama Cloud. Check your connection and try again.' : 'Cannot reach the Ollama server. Check OLLAMA_HOST and try again.');
   }
-  if (response.status === 401) {
-    throw new Error('Ollama Cloud rejected the API key. Check the key and try again.');
-  }
+  if (response.status === 401) return false;
   if (!response.ok) throw new Error(`Ollama account check failed (HTTP ${response.status}). Try again shortly.`);
-  const data = await accountData(response) as {name?: unknown; Name?: unknown};
-  // The local API normalizes account fields; direct Cloud returns Go field names.
-  const name = data.name ?? data.Name;
-  if (typeof name !== 'string' || !name) throw new Error('Ollama did not confirm the account. Try signing in again.');
+  const data = await accountData(response) as {name?: unknown; Name?: unknown; email?: unknown; Email?: unknown};
+  if ([data.name, data.Name, data.email, data.Email].some(value => typeof value === 'string' && value.trim())) return true;
+  throw new Error('Ollama did not confirm the account. Try signing in again.');
+}
+
+export async function account(host: string, signal: AbortSignal, key: string, request: Fetch = globalThis.fetch): Promise<void> {
+  if (!await signedIn(host, signal, key, request)) throw new Error('Ollama Cloud rejected the API key. Check the key and try again.');
 }
 
 async function accountData(response: Response): Promise<unknown> {
