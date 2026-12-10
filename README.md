@@ -4,7 +4,7 @@ Use local and cloud Ollama models in [Pi](https://pi.dev/).
 
 ## Install
 
-Requires Pi 1.8.0+.
+Requires Pi 1.5.2+.
 
 ```sh
 pi install https://github.com/ollama/pi-ollama

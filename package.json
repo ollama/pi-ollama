@@ -12,8 +12,8 @@
     "test": "tsc --outDir .test-build && node --test .test-build/test/*.test.js"
   },
   "peerDependencies": {
-    "@earendil-works/pi-coding-agent": "^1.8.0",
-    "@earendil-works/pi-ai": "^1.8.0",
+    "@earendil-works/pi-coding-agent": "^1.5.2",
+    "@earendil-works/pi-ai": "^1.5.2",
     "@earendil-works/pi-tui": "*",
     "typebox": "*"
   },
