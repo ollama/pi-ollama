@@ -241,6 +241,10 @@ export default async function ollama(pi: ExtensionAPI) {
     const message = event.message;
     if (message.role !== 'assistant' || ![PROVIDER, CLOUD_PROVIDER].includes(message.provider) || message.stopReason !== 'error') return;
     const original = message.errorMessage ?? 'Unknown Ollama request error';
+    if (/^400: (?:\{\s*"message"\s*:\s*")?\S+ does not support tools(?:"[,}]|$)/.test(original)) {
+      const errorMessage = `Model "${message.model}" does not support tool calling.\nUse /model to choose a model that supports tools, or relaunch Pi with --no-tools to chat.`;
+      return {message: {...message, errorMessage}};
+    }
     const source = message.model.startsWith(CLOUD_PREFIX) || message.provider === CLOUD_PROVIDER ? cloud : catalog;
     const entry = source.entry(message.model);
     const errorMessage = source.directCloud ? explainCloudError(original)

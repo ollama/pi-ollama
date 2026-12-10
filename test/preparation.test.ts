@@ -7,6 +7,34 @@ import type {Api, Model, Provider} from '@earendil-works/pi-ai';
 import type {ExtensionAPI, ExtensionContext} from '@earendil-works/pi-coding-agent';
 import ollama from '../index.ts';
 
+test('an Ollama tool-support rejection tells Pi users how to switch models or chat without tools', async t => {
+  const agentDir = await mkdtemp(join(tmpdir(), 'pi-tool-guidance-'));
+  const previousDir = process.env.PI_CODING_AGENT_DIR;
+  t.after(async () => {
+    if (previousDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousDir;
+    await rm(agentDir, {recursive: true, force: true});
+  });
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  t.mock.method(globalThis, 'fetch', async () => { throw new TypeError('fetch failed'); });
+  const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => unknown>();
+  await ollama({
+    registerProvider() {}, registerTool() {}, registerCommand() {},
+    on(name: string, handler: (event: unknown, ctx: ExtensionContext) => unknown) { handlers.set(name, handler); },
+  } as unknown as ExtensionAPI);
+
+  const message = {role: 'assistant', provider: 'ollama', model: 'phi3:latest', stopReason: 'error',
+    errorMessage: '400: {"message":"registry.ollama.ai/library/phi3:latest does not support tools","type":"invalid_request_error","param":null,"code":null}'};
+  const ctx = {mode: 'tui', hasUI: true} as ExtensionContext;
+  const onMessageEnd = handlers.get('message_end')!;
+  assert.deepEqual(onMessageEnd({message}, ctx), {message: {...message,
+    errorMessage: 'Model "phi3:latest" does not support tool calling.\nUse /model to choose a model that supports tools, or relaunch Pi with --no-tools to chat.'}});
+  for (const errorMessage of ['400: context_length_exceeded', '500: phi3:latest does not support tools',
+    '400: {"message":"The selected endpoint does not support tools in this request"}']) {
+    assert.equal(onMessageEnd({message: {...message, errorMessage}}, ctx), undefined);
+  }
+});
+
 test('a prompt waits for an in-progress model load and uses its verified context', async () => {
   const agentDir = await mkdtemp(join(tmpdir(), 'pi-preparation-test-'));
   const previousDir = process.env.PI_CODING_AGENT_DIR;
