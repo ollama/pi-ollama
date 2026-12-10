@@ -36,3 +36,7 @@ Paste an [API key](https://ollama.com/settings/keys), then `/model` → choose `
 Cloud models also appear from a running Ollama server after `ollama signin`.
 
 Use `/web on` and `/web off` to turn the bundled web search and fetch tools on and off. They use your Ollama Cloud API key if configured, or your signed-in Ollama server.
+
+## Testing
+
+To verify Pi against your local Ollama server, see [Run the integration smoke test](docs/integration-testing.md).

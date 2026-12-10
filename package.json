@@ -9,7 +9,9 @@
   "pi": {"extensions": ["./index.ts"]},
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "tsc --outDir .test-build && node --test .test-build/test/*.test.js"
+    "test": "tsc --outDir .test-build && node --test .test-build/test/*.test.js",
+    "test:e2e": "node test/e2e/smoke.mjs",
+    "test:e2e:coverage": "node test/e2e/coverage.mjs"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "^1.5.2",

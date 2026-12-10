@@ -1,0 +1,43 @@
+name: Pi model and tool coverage
+
+on:
+  workflow_dispatch:
+    inputs:
+      ollama_host:
+        description: Loopback endpoint of the Ollama build serving on the runner
+        type: string
+        required: true
+        default: http://127.0.0.1:11434
+
+permissions:
+  contents: read
+
+jobs:
+  coverage:
+    runs-on: [self-hosted, linux, ollama-smoke]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Run Pi model and tool checks
+        env:
+          OLLAMA_SMOKE_HOST: ${{ inputs.ollama_host }}
+        run: |
+          npm run --silent test:e2e:coverage -- \
+            --host "$OLLAMA_SMOKE_HOST" --report-dir "$RUNNER_TEMP/pi-coverage"
+      - name: Show coverage table
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/pi-coverage/report.md" ]; then
+            cat "$RUNNER_TEMP/pi-coverage/report.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pi-coverage
+          path: ${{ runner.temp }}/pi-coverage/
+          if-no-files-found: warn

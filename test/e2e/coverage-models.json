@@ -1,0 +1,4 @@
+[
+  {"model": "llama3.1:latest", "tools": ["read", "edit"]},
+  {"model": "qwen3.5:4b", "tools": ["read", "edit"]}
+]
