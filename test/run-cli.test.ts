@@ -41,7 +41,11 @@ test("bundled Pi gives an 8K local turn room to answer and checkpoints the turn"
   const address = server.address();
   assert.ok(address && typeof address !== "string");
   const dir = await mkdtemp(join(tmpdir(), "ollama-8k-test-"));
-  t.after(() => rm(dir, {recursive: true, force: true}));
+  let stopPi: (() => Promise<void>) | undefined;
+  t.after(async () => {
+    await stopPi?.();
+    await rm(dir, {recursive: true, force: true});
+  });
   await writeFile(join(dir, "settings.json"), JSON.stringify({compaction: {reserveTokens: 512, keepRecentTokens: 1024}, defaultTools: []}));
   const root = resolve(import.meta.dirname, '../..');
   const cli = join(root, 'node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js');
@@ -50,7 +54,11 @@ test("bundled Pi gives an 8K local turn room to answer and checkpoints the turn"
     "--extension", join(root, "index.ts"), "--provider", "ollama", "--model", "small:local",
   ], { cwd: dir, env: {...process.env, PI_CODING_AGENT_DIR: dir, PI_OFFLINE: "1", OLLAMA_RUN_CLI: "true", OLLAMA_TASK_MODEL: "small:local", OLLAMA_TASK_SOURCE_LABELS: "true",
     OLLAMA_TASK_NO_CLOUD: "1", OLLAMA_API_KEY: "", OLLAMA_HOST: `http://127.0.0.1:${address.port}`} });
-  t.after(() => proc.kill());
+  const closed = new Promise<void>(resolve => proc.once("close", () => resolve()));
+  stopPi = async () => {
+    proc.kill();
+    await closed;
+  };
   const events = createInterface({input: proc.stdout})[Symbol.asyncIterator]();
   for (const message of ["The release gate is maple. " + "record ".repeat(2250), "Which gate was it?"]) {
     proc.stdin.write(JSON.stringify({type: "prompt", message}) + "\n");
