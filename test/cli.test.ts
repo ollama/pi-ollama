@@ -76,8 +76,9 @@ test('installed plugin handles images, tools, controls, continuation and errors 
     OLLAMA_HOST: host, PI_SKIP_VERSION_CHECK: '1', PI_TELEMETRY: '0', PI_CLI_PROBE: probe};
   delete (env as NodeJS.ProcessEnv).OLLAMA_API_KEY;
   delete (env as NodeJS.ProcessEnv).OLLAMA_PI_LAUNCH;
-  const run = (args: string[]) => new Promise<{code: number | null; output: string}>((resolve, reject) => {
-    const child = spawn(process.execPath, [cli, ...args], {cwd: project, env, stdio: ['ignore', 'pipe', 'pipe']});
+  const run = (args: string[], endpoint = host) => new Promise<{code: number | null; output: string}>((resolve, reject) => {
+    const child = spawn(process.execPath, [cli, ...args],
+      {cwd: project, env: {...env, OLLAMA_HOST: endpoint}, stdio: ['ignore', 'pipe', 'pipe']});
     let output = '';
     const timer = setTimeout(() => { child.kill(); reject(new Error('Pi CLI timed out')); }, 30000);
     child.stdout.on('data', value => { output += value; });
@@ -116,6 +117,26 @@ JSON.stringify({model:ctx.model?.id,contextWindow:ctx.model?.contextWindow})+'\\
     assert.equal(installed.code, 0, installed.output);
     const saved = await readFile(join(agent, 'settings.json'), 'utf8');
     assert.ok(JSON.parse(saved).packages.length, 'Pi persists the local package installation');
+
+    await t.test('startup distinguishes an unreachable server from a missing model', async () => {
+      const unused = createServer();
+      await new Promise<void>(resolve => unused.listen(0, '127.0.0.1', resolve));
+      const address = unused.address();
+      await new Promise<void>(resolve => unused.close(() => resolve()));
+      assert.ok(address && typeof address !== 'string');
+      const endpoint = `http://127.0.0.1:${address.port}`;
+      const args = [...base, '--offline', '--no-session', '-p', 'Reply READY.', '--model'];
+
+      const offline = await run([...args, `ollama/${local}`], endpoint);
+      assert.equal(offline.code, 1, offline.output);
+      assert.ok(offline.output.includes(`Cannot connect to Ollama at ${endpoint}.\nStart Ollama or point OLLAMA_HOST at a running Ollama server, then retry.`), offline.output);
+      assert.doesNotMatch(offline.output, /not found/);
+
+      const missing = await run([...args, 'ollama/fixture-missing:latest']);
+      assert.equal(missing.code, 1, missing.output);
+      assert.match(missing.output, /ollama pull fixture-missing:latest/);
+      assert.doesNotMatch(missing.output, /Cannot connect to Ollama/);
+    });
 
     await t.test('local PNG and thinking off', async () => {
       await turn(['--model', `ollama/${local}`, '--thinking', 'off', '@' + image]);

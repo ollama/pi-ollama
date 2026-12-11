@@ -1,5 +1,5 @@
 import type {ExtensionAPI, ExtensionContext, SessionStartEvent} from '@earendil-works/pi-coding-agent';
-import {buildSessionContext, getAgentDir, ModelRuntime, parseArgs, readStoredCredential} from '@earendil-works/pi-coding-agent';
+import {buildSessionContext, getAgentDir, ModelRuntime, parseArgs, readStoredCredential, resolveCliModel} from '@earendil-works/pi-coding-agent';
 import {InMemoryCredentialStore, InMemoryModelsStore} from '@earendil-works/pi-ai';
 import {join} from 'node:path';
 import {Catalog, CLOUD_HOST, CLOUD_PREFIX, CLOUD_PROVIDER, DEFAULT_HOST, PROVIDER, cloudModelId, isCloud, serverURL} from './src/catalog.ts';
@@ -51,6 +51,24 @@ export default async function ollama(pi: ExtensionAPI) {
     return (await serverAuth.getAuth(model, {signal, env: options?.env}))?.auth;
   });
   serverAuth.registerNativeProvider({...provider, auth: {}});
+  if (catalog.discoveryError instanceof OllamaConnectionError) {
+    const args = parseArgs(process.argv.slice(2));
+    const model = args.model?.trim() ?? '';
+    const qualified = model.toLowerCase().startsWith(`${PROVIDER}/`);
+    const explicitProvider = args.provider?.toLowerCase();
+    const id = qualified ? model.slice(PROVIDER.length + 1) : model;
+    if (id && !id.startsWith(CLOUD_PREFIX) && (explicitProvider ?? (qualified ? PROVIDER : undefined)) === PROVIDER
+      && !args.help && args.listModels === undefined) {
+      // Pi rejects an unresolved --model before session_start. Give its
+      // resolver a chance to find a model configured for a different host.
+      await serverAuth.refresh({providers: [PROVIDER], allowNetwork: false});
+      const resolved = resolveCliModel({cliProvider: args.provider, cliModel: model, cliThinking: args.thinking,
+        inlineApiKey: Boolean(args.apiKey), modelRuntime: serverAuth});
+      if (!resolved.model || resolved.warning || serverURL(resolved.model.baseUrl) === serverHost) {
+        launchFailure(`Cannot connect to Ollama at ${serverHost}.\nStart Ollama or point OLLAMA_HOST at a running Ollama server, then retry.`);
+      }
+    }
+  }
   pi.registerProvider(provider);
   registerWebTools(pi, serverHost);
   const defaultSetup = launchDefaultSetup(pi);
