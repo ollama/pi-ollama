@@ -1,7 +1,7 @@
-import {readStoredCredential, type ExtensionAPI} from '@earendil-works/pi-coding-agent';
+import {readStoredCredential, type ExtensionAPI, type ExtensionCommandContext} from '@earendil-works/pi-coding-agent';
 import {Type, type TSchema} from 'typebox';
 import {Value} from 'typebox/value';
-import {resolveCloudKey} from './auth.ts';
+import {resolveCloudKey, signedIn} from './auth.ts';
 import {CLOUD_HOST, PROVIDER, type Fetch} from './catalog.ts';
 
 // Legacy releases use web_* or ollama_web_*. Pi checks IDs even for inactive tools.
@@ -22,14 +22,44 @@ const fetchResponse = Type.Object({
 });
 
 export function registerWebTools(pi: ExtensionAPI, serverHost: string, request: Fetch = globalThis.fetch): void {
-  async function call<T extends TSchema>(endpoint: 'web_search' | 'web_fetch', body: object, schema: T, signal?: AbortSignal) {
-    // Model-specific configuration can contain a key for a different server.
-    // Read only the Pi login credential for Ollama and the Ollama Cloud environment key.
+  let enabling: AbortController | undefined;
+  const rejectedKey = process.env.OLLAMA_RUN_CLI === 'true'
+    ? 'Ollama rejected the web search API key. Update OLLAMA_API_KEY and start a new chat.'
+    : `Ollama rejected the web tools API key. ${keyHelp}`;
+
+  function setWebTools(on: boolean) {
+    const active = pi.getActiveTools().filter(name => name !== searchTool && name !== fetchTool);
+    pi.setActiveTools(on ? [...active, ...webTools] : active);
+    pi.events.emit('ollama:web-tools', on ? [...webTools] : []);
+  }
+
+  async function webKey() {
     const stored = readStoredCredential(PROVIDER);
     const savedKey = stored?.type === 'api_key' ? stored.key?.trim() : undefined;
     const resolved = await resolveCloudKey(savedKey && savedKey !== 'ollama' ? savedKey : undefined,
       () => process.env.OLLAMA_API_KEY?.trim());
-    const key = resolved === 'ollama' ? undefined : resolved;
+    return resolved === 'ollama' ? undefined : resolved;
+  }
+
+  async function signIn(ctx: ExtensionCommandContext, signal: AbortSignal) {
+    const key = await webKey();
+    if (await signedIn(key ? CLOUD_HOST : serverHost, signal, key ?? '', request)) return true;
+    signal.throwIfAborted();
+    setWebTools(false);
+    if (key) throw new Error(rejectedKey);
+    if (ctx.mode !== 'tui') throw new Error('Run ollama signin, then try /web on again.');
+    if (!await ctx.ui.confirm('Sign in to use web search?', 'Open Ollama in your browser.', {signal})) return false;
+    signal.throwIfAborted();
+    const result = await pi.exec(process.env.OLLAMA_RUN_EXECUTABLE || 'ollama', ['signin'], {signal, timeout: 10000});
+    if (result.code !== 0) throw new Error('Run ollama signin in your terminal, then try /web on again.');
+    const link = result.stdout.trim().split(/\s+/).find(word => word.startsWith('https://ollama.com/'));
+    if (!await ctx.ui.confirm('Finished signing in?', link ?? 'Finish signing in to Ollama in your browser, then continue.', {signal})) return false;
+    if (!await signedIn(serverHost, signal, '', request)) throw new Error('Finish signing in, then try /web on again.');
+    return true;
+  }
+
+  async function call<T extends TSchema>(endpoint: 'web_search' | 'web_fetch', body: object, schema: T, signal?: AbortSignal) {
+    const key = await webKey();
     const base = key ? `${CLOUD_HOST}/api` : `${serverHost}/api/experimental`;
     signal?.throwIfAborted();
 
@@ -51,8 +81,12 @@ export function registerWebTools(pi: ExtensionAPI, serverHost: string, request: 
       throw new Error(key ? 'Cannot reach Ollama web tools. Check your connection and try again.'
         : `Cannot reach the Ollama server. ${serverHelp}`);
     });
-    if (response.status === 401) throw new Error(key ? `Ollama rejected the web tools API key. ${keyHelp}`
-      : `Run ollama signin on the Ollama server to use its web tools. ${keyHelp}`);
+    if (response.status === 401) {
+      setWebTools(false);
+      if (key) throw new Error(rejectedKey);
+      throw new Error(process.env.OLLAMA_RUN_CLI === 'true' ? 'Sign in with /web on to use web search.'
+        : `Run ollama signin on the Ollama server to use its web tools. ${keyHelp}`);
+    }
     if (!response.ok) throw new Error(`Ollama web request failed (HTTP ${response.status}).`);
     const data: unknown = await response.json().catch(() => undefined);
     checkAbort();
@@ -99,20 +133,33 @@ export function registerWebTools(pi: ExtensionAPI, serverHost: string, request: 
         ctx.ui.notify('Use /web on or /web off.', 'info');
         return;
       }
-      const active = new Set(pi.getActiveTools());
-      if (mode === 'on') {
-        const available = new Set(pi.getAllTools().map(tool => tool.name));
-        if (!webTools.every(name => available.has(name))) {
-          ctx.ui.notify('Pi’s tool settings exclude Ollama web tools.', 'warning');
-          return;
+      enabling?.abort();
+      if (mode === 'off') {
+        setWebTools(false);
+        ctx.ui.notify('Web search is off.', 'info');
+        return;
+      }
+      const available = new Set(pi.getAllTools().map(tool => tool.name));
+      if (!webTools.every(name => available.has(name)) || process.env.OLLAMA_RUN_CLI === 'true' && !pi.getActiveTools().includes('read')) {
+        ctx.ui.notify('Web search is unavailable with the current tool settings.', 'warning');
+        return;
+      }
+      const attempt = new AbortController();
+      enabling = attempt;
+      const signal = ctx.signal ? AbortSignal.any([attempt.signal, ctx.signal]) : attempt.signal;
+      try {
+        if (await signIn(ctx, signal) && !signal.aborted) {
+          setWebTools(true);
+          ctx.ui.notify('Web search is on.', 'info');
         }
+      } catch (error) {
+        if (!signal.aborted) {
+          setWebTools(false);
+          ctx.ui.notify(error instanceof Error ? error.message : 'Could not enable web search.', 'warning');
+        }
+      } finally {
+        if (enabling === attempt) enabling = undefined;
       }
-      for (const name of webTools) {
-        if (mode === 'on') active.add(name);
-        else active.delete(name);
-      }
-      pi.setActiveTools([...active]);
-      ctx.ui.notify(`Ollama web search and fetch are ${mode}.`, 'info');
     },
   });
 }

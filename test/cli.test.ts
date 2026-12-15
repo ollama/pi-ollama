@@ -21,6 +21,7 @@ test('installed plugin handles images, tools, controls, continuation and errors 
   const requests: Record<string, any>[] = [];
   const paths: string[] = [];
   let status = 200;
+  let signedIn = false;
   let tool: {name: string; parameters: Record<string, string>} | undefined;
   const server = createServer(async (req, res) => {
     try {
@@ -30,7 +31,7 @@ test('installed plugin handles images, tools, controls, continuation and errors 
       const body = raw ? JSON.parse(raw) : {};
       let value: unknown;
       switch (req.url) {
-        case '/api/me': res.statusCode = 401; value = {error: 'Unauthorized'}; break;
+        case '/api/me': res.statusCode = signedIn ? 200 : 401; value = signedIn ? {name: 'fixture'} : {error: 'Unauthorized'}; break;
         case '/api/tags': value = {models: [{name: local}, {name: cloud, remote_model: 'fixture'}]}; break;
         case '/api/ps': value = {models: [{name: local, context_length: 65536}]}; break;
         case '/api/show': value = {capabilities: ['completion', 'tools', 'vision'],
@@ -76,9 +77,9 @@ test('installed plugin handles images, tools, controls, continuation and errors 
     OLLAMA_HOST: host, PI_SKIP_VERSION_CHECK: '1', PI_TELEMETRY: '0', PI_CLI_PROBE: probe};
   delete (env as NodeJS.ProcessEnv).OLLAMA_API_KEY;
   delete (env as NodeJS.ProcessEnv).OLLAMA_PI_LAUNCH;
-  const run = (args: string[], endpoint = host) => new Promise<{code: number | null; output: string}>((resolve, reject) => {
+  const run = (args: string[], endpoint = host, overrides?: NodeJS.ProcessEnv) => new Promise<{code: number | null; output: string}>((resolve, reject) => {
     const child = spawn(process.execPath, [cli, ...args],
-      {cwd: project, env: {...env, OLLAMA_HOST: endpoint}, stdio: ['ignore', 'pipe', 'pipe']});
+      {cwd: project, env: {...env, OLLAMA_HOST: endpoint, ...overrides}, stdio: ['ignore', 'pipe', 'pipe']});
     let output = '';
     const timer = setTimeout(() => { child.kill(); reject(new Error('Pi CLI timed out')); }, 30000);
     child.stdout.on('data', value => { output += value; });
@@ -103,7 +104,7 @@ test('installed plugin handles images, tools, controls, continuation and errors 
   };
   try {
     for (const dir of [agent, project, env.HOME, env.PI_CODING_AGENT_SESSION_DIR]) await mkdir(dir, {recursive: true});
-    await writeFile(join(agent, 'settings.json'), JSON.stringify({lastChangelogVersion: '1.5.2', hideThinkingBlock: true,
+    await writeFile(join(agent, 'settings.json'), JSON.stringify({lastChangelogVersion: '1.8.0', hideThinkingBlock: true,
       retry: {enabled: false, provider: {maxRetries: 0, timeoutMs: 10000}}}));
     await writeFile(join(project, 'marker with spaces.txt'), 'READ-WINDOWS-72');
     const image = join(project, 'image with spaces.png');
@@ -136,6 +137,18 @@ JSON.stringify({model:ctx.model?.id,contextWindow:ctx.model?.contextWindow})+'\\
       assert.equal(missing.code, 1, missing.output);
       assert.match(missing.output, /ollama pull fixture-missing:latest/);
       assert.doesNotMatch(missing.output, /Cannot connect to Ollama/);
+
+      const runArgs = [...base, '--offline', '--no-session', '-p', 'Reply READY.', '--provider', 'ollama', '--model'];
+      const runEnv = {OLLAMA_RUN_CLI: 'true', OLLAMA_TASK_NO_CLOUD: '1', OLLAMA_TASK_SOURCE_LABELS: 'true'};
+      const localId = 'fixture-vision:local';
+      const bundledLocal = await run([...runArgs, localId], endpoint, {...runEnv, OLLAMA_TASK_MODEL: localId});
+      assert.equal(bundledLocal.code, 1, bundledLocal.output);
+      assert.match(bundledLocal.output, /Cannot connect to Ollama at/);
+
+      const bundledCloud = await run([...runArgs, cloud], endpoint, {...runEnv, OLLAMA_TASK_MODEL: cloud});
+      assert.equal(bundledCloud.code, 1, bundledCloud.output);
+      assert.match(bundledCloud.output, /Unknown provider "ollama"/);
+      assert.doesNotMatch(bundledCloud.output, /Cannot connect to Ollama/);
     });
 
     await t.test('local PNG and thinking off', async () => {
@@ -193,6 +206,8 @@ JSON.stringify({model:ctx.model?.id,contextWindow:ctx.model?.contextWindow})+'\\
       }
     });
     await t.test('web tools can be toggled with the standalone tools enabled', async () => {
+      signedIn = true;
+      Object.assign(env, {PI_OFFLINE: '1'});
       status = 200;
       const legacy = join(root, 'standalone-web.ts');
       await writeFile(legacy, `import {Type} from 'typebox';

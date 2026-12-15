@@ -35,7 +35,7 @@ test('an Ollama tool-support rejection tells Pi users how to switch models or ch
   }
 });
 
-test('a prompt waits for an in-progress model load and uses its verified context', async () => {
+test('a prompt waits for an in-progress model load and uses its verified context', {timeout: 10000}, async () => {
   const agentDir = await mkdtemp(join(tmpdir(), 'pi-preparation-test-'));
   const previousDir = process.env.PI_CODING_AGENT_DIR;
   const previousHost = process.env.OLLAMA_HOST;
@@ -53,6 +53,7 @@ test('a prompt waits for an in-progress model load and uses its verified context
   process.env.OLLAMA_HOST = 'http://example.test';
   globalThis.fetch = async input => {
     const path = new URL(String(input)).pathname;
+    if (path === '/api/me') return Response.json({name: 'fixture'});
     if (path === '/api/tags') return Response.json({models: [{name: 'local:latest', digest: 'a'}]});
     if (path === '/api/show') return Response.json({capabilities: ['completion'], model_info: {'model.context_length': 262144}});
     if (path === '/api/ps') return Response.json({models: loaded ? [{name: 'local:latest', digest: 'a', context_length: 65536}] : []});
@@ -85,7 +86,9 @@ test('a prompt waits for an in-progress model load and uses its verified context
   } as unknown as ExtensionAPI;
   try {
     await ollama(pi);
-    selected = provider!.getModels()[0];
+    const local = provider!.getModels().find(model => model.id === 'local:latest');
+    assert.ok(local, 'Expected the local fixture model in the catalog');
+    selected = local;
     const selection = handlers.get('model_select')!({}, ctx);
     await loadStarted;
     assert.deepEqual(statuses, ['Checking Ollama context…', 'Loading local:latest in Ollama…']);

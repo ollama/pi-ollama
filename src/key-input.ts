@@ -7,7 +7,6 @@ export function maskInputLine(line: string): string {
     .map((part, index) => index % 2 ? part : part.replace(/\S/gu, '*')).join('');
 }
 
-/** Pi 1.5.2 does not mask its native secret prompt. Keep the key out of rendering. */
 export async function promptCloudKey(ctx: ExtensionContext, signal: AbortSignal): Promise<string> {
   let cleanup = () => {};
   try {

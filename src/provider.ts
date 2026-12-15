@@ -1,25 +1,30 @@
 import {createProvider, openAICompletionsApi} from '@earendil-works/pi-ai/compat';
 import {lazyStream} from '@earendil-works/pi-ai';
 import type {Api, Model, ModelAuth, Provider, ProviderEnv, RefreshModelsContext, StreamOptions} from '@earendil-works/pi-ai';
-import {Catalog, CLOUD_HOST, CLOUD_PREFIX, PROVIDER, serverURL} from './catalog.ts';
+import {Catalog, CLOUD_HOST, CLOUD_PREFIX, PROVIDER, catalogModels, isDirectCloudModel, serverURL} from './catalog.ts';
 import {explainError, explainCloudError, OllamaConnectionError, UnsupportedImagesError} from './errors.ts';
 import {cloudAuth, type KeyPrompt} from './auth.ts';
+import {hasCloudKey} from './launch.ts';
+import {localOutputLimit, smallLocalWindow} from './local-context.ts';
 
 export function ollamaProvider(server: Catalog, cloud: Catalog, hasSubmittedImages: () => boolean, promptKey?: KeyPrompt, loginEnv?: ProviderEnv, resolveServerAuth?: (model: Model<Api>, options?: StreamOptions) => Promise<ModelAuth | undefined>): Provider<'openai-completions'> {
   const api = openAICompletionsApi();
   const auth = cloudAuth(undefined, promptKey).apiKey!;
   function guard(model: Model<Api>, key?: string) {
-    const direct = model.id.startsWith(CLOUD_PREFIX);
+    const direct = server.runSession ? isDirectCloudModel(model) : model.id.startsWith(CLOUD_PREFIX);
     const source = direct ? cloud : server;
     if (direct) {
       if (serverURL(model.baseUrl) !== CLOUD_HOST) throw new Error('Ollama Cloud API keys can only be used with https://ollama.com/v1.');
       if (!key || key === 'ollama') throw new Error('Sign in to Ollama Cloud with /login ollama, or set OLLAMA_API_KEY.');
     }
+    if (server.runSession && !direct && model.id.endsWith(':cloud') && serverURL(model.baseUrl) !== server.host) {
+      throw new Error('Cloud models must use the configured Ollama server or https://ollama.com/v1.');
+    }
     source.guard(model);
     if (hasSubmittedImages() && !model.input.includes('image')) throw new UnsupportedImagesError(model.id);
   }
-  async function requestOptions(model: Model<Api>, options?: StreamOptions) {
-    const direct = model.id.startsWith(CLOUD_PREFIX);
+  async function requestOptions(model: Model<Api>, options?: StreamOptions, localMaxTokens?: number) {
+    const direct = server.runSession ? isDirectCloudModel(model) : model.id.startsWith(CLOUD_PREFIX);
     const serverAuth = direct ? undefined : await resolveServerAuth?.(model, options);
     let headers = options?.headers;
     if (!direct) {
@@ -29,9 +34,14 @@ export function ollamaProvider(server: Catalog, cloud: Catalog, hasSubmittedImag
       }
       Object.assign(headers, serverAuth?.headers);
     }
+    const nativeId = (direct ? cloud : server).entry(model.id)?.tag.name ?? model.id;
     return {...options, headers, apiKey: direct ? options?.apiKey : serverAuth?.apiKey ?? 'ollama',
-      onPayload: direct ? async (payload: unknown, selected: Model<Api>) => {
-        const native = {...payload as object, model: model.id.slice(CLOUD_PREFIX.length)};
+      onPayload: nativeId !== model.id || localMaxTokens !== undefined ? async (payload: unknown, selected: Model<Api>) => {
+        const native: Record<string, unknown> = {...payload as object, model: nativeId};
+        if (localMaxTokens !== undefined) {
+          const field = 'max_completion_tokens' in native ? 'max_completion_tokens' : 'max_tokens';
+          native[field] = localMaxTokens;
+        }
         return await options?.onPayload?.(native, selected) ?? native;
       } : options?.onPayload};
   }
@@ -60,25 +70,28 @@ export function ollamaProvider(server: Catalog, cloud: Catalog, hasSubmittedImag
       },
       streamSimple(model, context, options) {
         guard(model, options?.apiKey);
-        return lazyStream(model, async () => api.streamSimple(model, context, await requestOptions(model, options)), undefined, options?.signal);
+        const limit = server.runSession && smallLocalWindow(server, model) ? localOutputLimit(model, context, options?.maxTokens) : undefined;
+        return lazyStream(model, async () => api.streamSimple(model, context, await requestOptions(model, options, limit)), undefined, options?.signal);
       },
     },
   });
   return {
     ...delegate,
-    getModels: () => [...cloud.models(), ...server.models()],
-    getAllModels: () => [...cloud.models(), ...server.models()],
+    getModels: () => catalogModels(server, cloud, hasCloudKey()),
+    getAllModels: () => catalogModels(server, cloud, hasCloudKey()),
     filterModels(models, credential) {
       const key = credential?.type === 'api_key' ? credential.key : undefined;
-      const configured = !!((key && key !== 'ollama') || process.env.OLLAMA_API_KEY);
+      const configured = !!(key && key !== 'ollama' || hasCloudKey());
       // Keep cached model metadata for existing sessions, but don't offer an unreachable server in the picker.
       const unavailableEndpoint = server.discoveryError instanceof OllamaConnectionError ? `${server.host}/v1` : undefined;
-      return models.filter(model => model.id.startsWith(CLOUD_PREFIX) ? configured : model.baseUrl !== unavailableEndpoint);
+      if (!server.runSession) return models.filter(model => model.id.startsWith(CLOUD_PREFIX) ? configured : model.baseUrl !== unavailableEndpoint);
+      return models.filter(model => (!model.id.startsWith(CLOUD_PREFIX) || model.id.endsWith(':local'))
+        && (isDirectCloudModel(model) ? configured : model.baseUrl !== unavailableEndpoint));
     },
     async refreshModels(context: RefreshModelsContext) {
       if (server.offline || !context.allowNetwork || context.signal.aborted) return;
       const key = context.credential?.type === 'api_key' ? context.credential.key : undefined;
-      const configured = !server.cloudDiscoveryDisabled && !!((key && key !== 'ollama') || process.env.OLLAMA_API_KEY);
+      const configured = !server.cloudDiscoveryDisabled && !!(key && key !== 'ollama' || hasCloudKey());
       const serverSignedIn = !server.cloudDiscoveryDisabled && await server.signedIn(context.signal, configured ? 1500 : 5000);
       await context.publish({update: () => { server.useCloudCatalog(serverSignedIn ? cloud : undefined); }});
       const results = await Promise.allSettled([server, ...(configured || serverSignedIn ? [cloud] : [])].map(async source => {
