@@ -19,12 +19,10 @@ type LaunchMigration = {
   defaultModel?: DefaultMigration;
 };
 
-async function migrateLaunchDefault(agentDir: string, models: unknown[]): Promise<DefaultMigration | undefined> {
+async function migrateLaunchDefault(agentDir: string, aliases: ReadonlySet<string>): Promise<DefaultMigration | undefined> {
   const settings = SettingsManager.create(process.cwd(), agentDir, {projectTrusted: false});
   const {defaultProvider, defaultModel: id} = settings.getGlobalSettings();
-  if (defaultProvider !== PROVIDER || typeof id !== 'string' || !id || basename(id).includes(':')) return;
-  const matching = models.filter(model => model && typeof model === 'object' && 'id' in model && model.id === id);
-  if (!matching.length || !matching.every(managed)) return;
+  if (defaultProvider !== PROVIDER || !id || !aliases.has(id)) return;
 
   checkSettings(settings);
   // An untagged Ollama name refers to the latest tag. The marker proves
@@ -88,7 +86,10 @@ export async function migrateLaunchModels(agentDir: string): Promise<LaunchMigra
   }
   const moveEndpoint = !!host && host !== CLOUD_HOST;
   const removeDummy = provider?.apiKey === 'ollama';
-  if (!hasManaged && !(oldMigration && (moveEndpoint || removeDummy))) return result;
+  if (!hasManaged && !(oldMigration && (moveEndpoint || removeDummy))) {
+    if (result.managedAliases.size) result.defaultModel = await migrateLaunchDefault(agentDir, result.managedAliases);
+    return result;
+  }
   await backup(originalBackup, original);
   // Keep a separate restore point for users already migrated by an older plugin.
   await backup(`${path}.pre-ollama-cloud.bak`, original);
@@ -121,7 +122,7 @@ export async function migrateLaunchModels(agentDir: string): Promise<LaunchMigra
       throw new Error('models.json changed while migrating Launch models. Run /reload to try again.');
     }
     // Save the canonical default before retiring the entry that identifies it.
-    if (hasManaged) result.defaultModel = await migrateLaunchDefault(agentDir, models);
+    if (result.managedAliases.size) result.defaultModel = await migrateLaunchDefault(agentDir, result.managedAliases);
     if (result.defaultModel && await readFile(path, 'utf8') !== original) {
       throw new Error('models.json changed while migrating Launch models. Run /reload to try again.');
     }

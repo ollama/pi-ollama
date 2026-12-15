@@ -47,14 +47,19 @@ test('Launch metadata is backed up and only the managed untagged default is upda
   } finally { await rm(root, {recursive: true, force: true}); }
 });
 
-test('a backup identifies retired session aliases unless Pi has a live manual ID', async t => {
-  for (const manual of [false, true]) await t.test(manual ? 'manual ID wins' : 'removed provider', async () => {
+test('a backup recovers a retired Launch default and respects manual IDs', async t => {
+  for (const {name, manual, savedId, expectedId} of [
+    {name: 'removed provider', manual: false, savedId: 'bravo', expectedId: 'bravo:latest'},
+    {name: 'manual ID wins', manual: true, savedId: 'bravo', expectedId: 'bravo'},
+    {name: 'unmarked backup entry', manual: false, savedId: 'other-manual', expectedId: 'other-manual'},
+  ]) await t.test(name, async () => {
     const root = await mkdtemp(join(tmpdir(), 'pi-launch-backup-'));
     try {
       const models = JSON.stringify({providers: manual ? {ollama: {models: [{id: 'bravo'}]}} : {}});
       const backup = JSON.stringify({providers: {ollama: {models: [{id: 'bravo', _launch: true},
         {id: 'tagged:latest', _launch: true}, {id: 'other-manual'}]}}});
-      const defaults = {defaultProvider: 'ollama', defaultModel: 'bravo', theme: 'light'};
+      const defaults = {defaultProvider: 'ollama', defaultModel: savedId, theme: 'light',
+        packages: ['keep-package'], enabledModels: ['other/*', 'ollama/*']};
       const modelsPath = join(root, 'models.json');
       const backupPath = `${modelsPath}.pre-ollama-plugin.bak`;
       const settingsPath = join(root, 'settings.json');
@@ -64,10 +69,18 @@ test('a backup identifies retired session aliases unless Pi has a live manual ID
       const result = await migrateLaunchModels(root);
       assert.equal(result.catalogChanged, false);
       assert.deepEqual([...result.managedAliases], manual ? [] : ['bravo']);
-      assert.equal(result.defaultModel, undefined);
-      assert.equal(await readFile(settingsPath, 'utf8'), JSON.stringify(defaults));
+      if (savedId === expectedId) {
+        assert.equal(result.defaultModel, undefined);
+        assert.equal(await readFile(settingsPath, 'utf8'), JSON.stringify(defaults));
+      } else {
+        assert.deepEqual(result.defaultModel, {previous: savedId, current: expectedId});
+        assert.deepEqual(JSON.parse(await readFile(settingsPath, 'utf8')), {...defaults, defaultModel: expectedId});
+      }
       assert.equal(await readFile(modelsPath, 'utf8'), models);
       assert.equal(await readFile(backupPath, 'utf8'), backup);
+      const saved = await readFile(settingsPath, 'utf8');
+      assert.equal((await migrateLaunchModels(root)).defaultModel, undefined);
+      assert.equal(await readFile(settingsPath, 'utf8'), saved);
     } finally { await rm(root, {recursive: true, force: true}); }
   });
 });
