@@ -164,7 +164,7 @@ export default async function ollama(pi: ExtensionAPI) {
     let saved = session.model;
     if (freshStartup) {
       const {defaultProvider, defaultModel} = pi.getSettings();
-      const migration = migratedLaunchModels ? migratedLaunchModels.defaultModel : undefined;
+      const migration = migratedLaunchModels.defaultModel;
       // Pi may still hold settings loaded before the extension migrated the alias.
       const id = defaultProvider === PROVIDER && migration && defaultModel === migration.previous
         ? migration.current : defaultModel;
@@ -177,18 +177,21 @@ export default async function ollama(pi: ExtensionAPI) {
       : saved?.provider === PROVIDER ? saved.modelId : undefined;
     const scope = freshStartup ? ctx.scopedModels : [];
     const scopedChoice = scope.find(({model}) => model.provider === PROVIDER && model.id === savedId);
+    const legacySessionAlias = !freshStartup && saved?.provider === PROVIDER
+      && migratedLaunchModels.managedAliases.has(saved.modelId);
     if (savedId && (!scope.length || scopedChoice) && !virtualSelection && !modelOverride
-      && (ctx.model?.provider !== PROVIDER || ctx.model.id !== savedId)) {
+      && (ctx.model?.provider !== PROVIDER || ctx.model.id !== savedId || legacySessionAlias)) {
       // Pi can select from an unfinished startup auth snapshot. Recheck
       // Ollama before restoring the saved conversation model or default.
       await ctx.modelRegistry.refresh({providers: [PROVIDER], allowNetwork: false});
-      const replacement = ctx.modelRegistry.find(PROVIDER, savedId);
+      const replacement = ctx.modelRegistry.find(PROVIDER, savedId)
+        ?? (legacySessionAlias ? ctx.modelRegistry.find(PROVIDER, `${savedId}:latest`) : undefined);
       const savedThinking = freshStartup ? scopedChoice?.thinkingLevel
         : branch.find(entry => entry.type === 'thinking_level_change')?.thinkingLevel;
       const thinking = parseArgs([...(savedThinking ? ['--thinking', savedThinking] : []), ...process.argv.slice(2)]).thinking;
       if (replacement && await pi.setModel(replacement) && thinking) pi.setThinkingLevel(thinking);
     }
-    if (migratedLaunchModels) {
+    if (migratedLaunchModels.catalogChanged) {
       // Pi may have selected a model from its pre-migration snapshot. Refresh
       // all its metadata, not only context, before preparing the first request.
       await ctx.modelRegistry.refresh({providers: [PROVIDER], allowNetwork: false});

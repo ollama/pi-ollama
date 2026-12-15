@@ -27,6 +27,10 @@ test('Pi restores Ollama models when startup availability is still pending', {ti
     {name: 'server Cloud and another provider fallback', id: 'fixture:cloud', thinking: 'high', args: [], interactive: true},
     {name: 'direct Cloud', id: 'cloud/fixture', thinking: 'high', args: []},
     {name: 'legacy Cloud conversation', id: 'cloud/fixture', thinking: 'high', args: [], legacy: true},
+    {name: 'Launch-managed conversation uses the tagged ID from the old catalog marker',
+      id: 'fixture:latest', thinking: 'high', args: [], retiredLaunchAlias: true},
+    {name: 'explicit model overrides a Launch-managed conversation',
+      id: 'fixture:latest', thinking: 'off', args: ['--model', 'other/keep'], retiredLaunchAlias: true, skip: true},
     {name: 'explicit model stays selected', id: 'fixture:latest', thinking: 'off', args: ['--model', 'other/keep'], skip: true},
     {name: 'another provider conversation stays selected', id: 'fixture:latest', thinking: 'off', args: [], skip: true, other: true},
     {name: 'new session uses the saved Ollama default', id: 'fixture:cloud', thinking: 'low', args: ['--thinking', 'low'], fresh: true},
@@ -65,7 +69,7 @@ test('Pi restores Ollama models when startup availability is still pending', {ti
     const branch: SessionEntry[] = [
       {type: 'model_change', id: 'saved-model', parentId: null, timestamp,
         provider: scenario.other || scenario.fresh ? 'other' : scenario.legacy ? 'ollama-cloud' : 'ollama',
-        modelId: scenario.fresh ? 'keep' : scenario.legacy ? 'fixture' : scenario.id},
+        modelId: scenario.fresh ? 'keep' : (scenario.legacy || scenario.retiredLaunchAlias) ? 'fixture' : scenario.id},
       {type: 'thinking_level_change', id: 'saved-thinking', parentId: 'saved-model', timestamp, thinkingLevel: scenario.args.length ? 'off' : 'high'},
     ];
     if (!scenario.fresh) branch.push({type: 'message', id: 'prior-prompt', parentId: 'saved-thinking', timestamp,
@@ -111,6 +115,12 @@ test('Pi restores Ollama models when startup availability is still pending', {ti
       await writeFile(join(root, 'settings.json'), settings);
       if (scenario.launchAlias) {
         await writeFile(join(root, 'models.json'), JSON.stringify({providers: {ollama: {
+          models: [{id: 'fixture', _launch: true}],
+        }}}));
+      }
+      if (scenario.retiredLaunchAlias) {
+        await writeFile(join(root, 'models.json'), JSON.stringify({providers: {}}));
+        await writeFile(join(root, 'models.json.pre-ollama-plugin.bak'), JSON.stringify({providers: {ollama: {
           models: [{id: 'fixture', _launch: true}],
         }}}));
       }
