@@ -144,20 +144,21 @@ export class Catalog {
   discoveryError?: Error;
 
   constructor(host: string, private readonly request: Fetch = globalThis.fetch,
-    readonly directCloud = false, readonly offline = false) {
+    readonly directCloud = false, readonly offline = false, readonly cloudDiscoveryDisabled = offline) {
     this.host = serverURL(host);
   }
 
   get provider(): string { return PROVIDER; }
 
   canDiscover(host = this.host): boolean {
+    if (this.directCloud) return !this.cloudDiscoveryDisabled;
     if (!this.offline) return true;
     const {hostname} = new URL(host);
-    return !this.directCloud && (hostname === 'localhost' || hostname === '[::1]' || /^127(?:\.\d+){3}$/.test(hostname));
+    return hostname === 'localhost' || hostname === '[::1]' || /^127(?:\.\d+){3}$/.test(hostname);
   }
 
   fork(host = this.host): Catalog {
-    const next = new Catalog(host, this.request, this.directCloud, this.offline);
+    const next = new Catalog(host, this.request, this.directCloud, this.offline, this.cloudDiscoveryDisabled);
     if (next.host === this.host) {
       next.entries = this.entries;
       next.allocations = this.allocations;
@@ -357,10 +358,10 @@ export class Catalog {
       this.json<{models?: Tag[]}>('/api/tags', undefined, signal),
       this.directCloud ? undefined : this.readAllocations(signal),
       // The server can fetch updated recommendations from Cloud.
-      this.directCloud || this.offline ? new Map<string, number>() : this.readOutputLimits(signal),
+      this.directCloud || this.cloudDiscoveryDisabled ? new Map<string, number>() : this.readOutputLimits(signal),
     ]);
     // The server may forward /show for Cloud tags to ollama.com.
-    const pending = (tags.models ?? []).filter(tag => !this.offline
+    const pending = (tags.models ?? []).filter(tag => !this.cloudDiscoveryDisabled
       || !(tag.remote_host || tag.remote_model || /[:-]cloud$/i.test(tag.name)));
     const entries: Entry[] = [];
     const unavailable: SkippedModel[] = [];

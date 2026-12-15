@@ -20,16 +20,19 @@ export default async function ollama(pi: ExtensionAPI) {
   const storedHost = storedServer?.type === 'api_key' ? storedServer.env?.OLLAMA_HOST : undefined;
   // Pi normalizes both --offline and truthy PI_OFFLINE values before loading extensions.
   const offline = process.env.PI_OFFLINE === '1';
-  const cloudConfigured = !offline && hasCloudKey();
+  // Match Ollama's boolean environment handling for nonempty values.
+  const noCloud = process.env.OLLAMA_NO_CLOUD?.trim().replace(/^["']+|["']+$/g, '') ?? '';
+  const cloudDiscoveryDisabled = offline || (noCloud !== '' && !['0', 'f', 'F', 'false', 'False', 'FALSE'].includes(noCloud));
+  const cloudConfigured = !cloudDiscoveryDisabled && hasCloudKey();
   const serverHost = serverURL(process.env.OLLAMA_HOST || (typeof storedHost === 'string' ? storedHost : DEFAULT_HOST));
-  const catalog = new Catalog(serverHost, globalThis.fetch, false, offline);
-  const cloud = new Catalog(CLOUD_HOST, globalThis.fetch, true, offline);
+  const catalog = new Catalog(serverHost, globalThis.fetch, false, offline, cloudDiscoveryDisabled);
+  const cloud = new Catalog(CLOUD_HOST, globalThis.fetch, true, offline, cloudDiscoveryDisabled);
   async function discover(source: Catalog, timeout: number) {
     try { await source.refresh(undefined, AbortSignal.timeout(timeout)); }
     catch (error) { source.discoveryError = error instanceof Error ? error : new Error(String(error)); }
   }
   await Promise.all([discover(catalog, cloudConfigured ? 1500 : 15000), (async () => {
-    if (offline) return;
+    if (cloudDiscoveryDisabled) return;
     const serverSignedIn = await catalog.signedIn(undefined, cloudConfigured ? 1500 : 5000);
     if (cloudConfigured || serverSignedIn || wantsCloudMetadata(process.argv)) await discover(cloud, 15000);
     catalog.useCloudCatalog(serverSignedIn ? cloud : undefined);

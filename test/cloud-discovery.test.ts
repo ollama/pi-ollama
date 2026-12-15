@@ -9,14 +9,15 @@ import type {Provider} from '@earendil-works/pi-ai';
 import ollama from '../index.ts';
 
 test('Cloud discovery works with server sign-in, a saved key, or an environment key without pulling models', async t => {
-  for (const connection of ['server', 'saved-key', 'environment-key', 'key-and-server', 'offline'] as const) await t.test(connection, async () => {
+  for (const connection of ['server', 'saved-key', 'environment-key', 'key-and-server', 'offline', 'no-cloud'] as const) await t.test(connection, async () => {
     const root = await mkdtemp(join(tmpdir(), 'pi-cloud-discovery-'));
     const previous = {...process.env};
     const originalFetch = globalThis.fetch;
     const calls: {host: string; path: string; method: string}[] = [];
     const cloudNames = ['new-cloud', 'tagged:20b', 'installed'];
     const offline = connection === 'offline';
-    let serverRunning = offline || connection === 'server' || connection === 'key-and-server';
+    const noCloud = connection === 'no-cloud';
+    let serverRunning = noCloud || offline || connection === 'server' || connection === 'key-and-server';
     let signedIn = true;
     let installed = [{name: 'local:latest'}, {name: 'installed:cloud', remote_model: 'installed'}];
     let provider!: Provider<'openai-completions'>;
@@ -25,11 +26,13 @@ test('Cloud discovery works with server sign-in, a saved key, or an environment 
     process.env.OLLAMA_HOST = serverHost;
     if (offline) process.env.PI_OFFLINE = '1';
     else delete process.env.PI_OFFLINE;
+    if (noCloud) process.env.OLLAMA_NO_CLOUD = '1';
+    else delete process.env.OLLAMA_NO_CLOUD;
     delete process.env.OLLAMA_API_KEY;
     delete process.env.OLLAMA_LAUNCH_PI;
     if (connection === 'environment-key' || connection === 'key-and-server') process.env.OLLAMA_API_KEY = 'fixture-cloud-key';
     const settings = JSON.stringify({defaultProvider: 'other', defaultModel: 'keep', theme: 'light'});
-    const auth = JSON.stringify(offline || connection === 'saved-key' ? {ollama: {type: 'api_key', key: 'fixture-cloud-key'}} : {});
+    const auth = JSON.stringify(offline || noCloud || connection === 'saved-key' ? {ollama: {type: 'api_key', key: 'fixture-cloud-key'}} : {});
     const manual = JSON.stringify({providers: {ollama: {models: [{id: 'manual:latest', contextWindow: 8192, maxTokens: 256}]}}});
     await Promise.all([
       writeFile(join(root, 'settings.json'), settings), writeFile(join(root, 'auth.json'), auth, {mode: 0o600}),
@@ -67,11 +70,21 @@ test('Cloud discovery works with server sign-in, a saved key, or an environment 
       runtime.registerNativeProvider(provider);
       await runtime.refresh({providers: ['ollama'], allowNetwork: false});
       const models = () => runtime.getAvailableSnapshot().filter(model => model.provider === 'ollama');
-      if (offline) {
+      if (offline || noCloud) {
         assert.deepEqual(models().map(model => model.id).sort(), ['local:latest', 'manual:latest']);
         assert.deepEqual(calls.map(call => [call.host, call.path]), [
           [serverHost, '/api/tags'], [serverHost, '/api/ps'], [serverHost, '/api/show'],
         ]);
+        if (noCloud) {
+          calls.length = 0;
+          installed.push({name: 'refreshed:latest'});
+          await runtime.refresh({providers: ['ollama'], allowNetwork: true});
+          assert.deepEqual(models().map(model => model.id).sort(), ['local:latest', 'manual:latest', 'refreshed:latest']);
+          assert.deepEqual(calls.map(call => [call.host, call.path]), [
+            [serverHost, '/api/tags'], [serverHost, '/api/ps'], [serverHost, '/api/show'],
+          ], 'Refreshing discovers local models without probing Cloud');
+          assert.equal(await readFile(join(root, 'auth.json'), 'utf8'), auth);
+        }
         return;
       }
       const expected = connection === 'server' ? ['installed:cloud', 'local:latest', 'manual:latest', 'new-cloud:cloud', 'tagged:20b:cloud']
@@ -119,10 +132,10 @@ test('Cloud discovery works with server sign-in, a saved key, or an environment 
       }
     } finally {
       globalThis.fetch = originalFetch;
-      for (const name of ['PI_CODING_AGENT_DIR', 'PI_OFFLINE', 'OLLAMA_HOST', 'OLLAMA_API_KEY', 'OLLAMA_LAUNCH_PI']) {
+      for (const name of ['PI_CODING_AGENT_DIR', 'PI_OFFLINE', 'OLLAMA_NO_CLOUD', 'OLLAMA_HOST', 'OLLAMA_API_KEY', 'OLLAMA_LAUNCH_PI']) {
         if (previous[name] === undefined) delete process.env[name]; else process.env[name] = previous[name];
       }
-      await rm(root, {recursive: true, force: true});
+      await rm(root, {recursive: true, force: true, maxRetries: 3});
     }
   });
 });

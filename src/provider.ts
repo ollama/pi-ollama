@@ -78,8 +78,8 @@ export function ollamaProvider(server: Catalog, cloud: Catalog, hasSubmittedImag
     async refreshModels(context: RefreshModelsContext) {
       if (server.offline || !context.allowNetwork || context.signal.aborted) return;
       const key = context.credential?.type === 'api_key' ? context.credential.key : undefined;
-      const configured = !!((key && key !== 'ollama') || process.env.OLLAMA_API_KEY);
-      const serverSignedIn = await server.signedIn(context.signal, configured ? 1500 : 5000);
+      const configured = !server.cloudDiscoveryDisabled && !!((key && key !== 'ollama') || process.env.OLLAMA_API_KEY);
+      const serverSignedIn = !server.cloudDiscoveryDisabled && await server.signedIn(context.signal, configured ? 1500 : 5000);
       await context.publish({update: () => { server.useCloudCatalog(serverSignedIn ? cloud : undefined); }});
       const results = await Promise.allSettled([server, ...(configured || serverSignedIn ? [cloud] : [])].map(async source => {
         const next = source.fork();
