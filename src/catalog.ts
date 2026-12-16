@@ -53,11 +53,15 @@ interface SkippedModel {id: string; reason: string}
 interface AllocationSnapshot {models: Allocation[]; revision: number}
 interface ConfiguredContext {host: string; name: string; digest?: string; length: number}
 
-export function serverURL(value = DEFAULT_HOST): string {
-  const url = new URL(value.includes('://') ? value : `http://${value}`);
+export function serverURL(value = DEFAULT_HOST, bareHostPort?: string): string {
+  const input = value.trim();
+  const hasScheme = input.includes('://');
+  const url = new URL(hasScheme ? input : `http://${input}`);
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
     throw new Error('OLLAMA_HOST must be an HTTP(S) server address without credentials, query, or fragment.');
   }
+  const authority = input.split(/[\/\\]/, 1)[0];
+  if (bareHostPort && !hasScheme && !authority.replace(/^\[[^\]]+\]/, '').includes(':')) url.port = bareHostPort;
   url.pathname = url.pathname.replace(/\/v1\/?$/, '').replace(/\/$/, '');
   return url.href.replace(/\/$/, '');
 }
@@ -432,9 +436,11 @@ export class Catalog {
           try { show = await this.json<Show>('/api/show', {model: tag.name}, signal); }
           catch (error) {
             if (signal?.aborted) throw error;
-            // Tags can outlive a removed local model or a retired Cloud alias.
-            if (error instanceof OllamaHTTPError && [404, 410].includes(error.status)) {
-              const cloud = this.directCloud || tag.remote_host || tag.remote_model || /[:-]cloud$/i.test(tag.name);
+            // A stored Cloud tag may be forbidden by the server's Cloud policy.
+            const cloudTag = tag.remote_host || tag.remote_model || /[:-]cloud$/i.test(tag.name);
+            if (error instanceof OllamaHTTPError && ([404, 410].includes(error.status)
+              || error.status === 403 && !this.directCloud && cloudTag)) {
+              const cloud = this.directCloud || cloudTag;
               const reason = cloud && error.retiredVersion ? `Cloud version ${error.retiredVersion} was retired.`
                 : `model details unavailable (${error.status})`;
               unavailable.push({id: tag.name, reason});

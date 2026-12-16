@@ -29,7 +29,8 @@ export default async function ollama(pi: ExtensionAPI) {
     || (noCloud !== '' && !['0', 'f', 'F', 'false', 'False', 'FALSE'].includes(noCloud));
   const cloudConfigured = !cloudDiscoveryDisabled && hasCloudKey();
   const session = runSession ? 'run' : 'standalone';
-  const serverHost = serverURL(process.env.OLLAMA_HOST || (typeof storedHost === 'string' ? storedHost : DEFAULT_HOST));
+  const envHost = process.env.OLLAMA_HOST;
+  const serverHost = envHost ? serverURL(envHost, '11434') : serverURL(typeof storedHost === 'string' ? storedHost : DEFAULT_HOST);
   const catalog = new Catalog(serverHost, globalThis.fetch, false, offline, session, cloudDiscoveryDisabled);
   const cloud = new Catalog(CLOUD_HOST, globalThis.fetch, true, offline, session, cloudDiscoveryDisabled);
   async function discover(source: Catalog, timeout: number) {

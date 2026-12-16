@@ -10,7 +10,13 @@ const local: Entry = {tag: {name: 'local:latest', digest: 'a'}, show: {
 }};
 
 test('normalizes Ollama host and /v1 endpoint without losing a server prefix', () => {
-  assert.equal(serverURL('localhost:11434'), 'http://localhost:11434');
+  assert.equal(serverURL('localhost', '11434'), 'http://localhost:11434');
+  assert.equal(serverURL('localhost'), 'http://localhost');
+  assert.equal(serverURL('[::1]/ollama/v1', '11434'), 'http://[::1]:11434/ollama');
+  assert.equal(serverURL('localhost:80', '11434'), 'http://localhost');
+  assert.equal(serverURL('http://localhost', '11434'), 'http://localhost');
+  assert.equal(serverURL('https://localhost:8443', '11434'), 'https://localhost:8443');
+  assert.equal(serverURL('localhost:11434', '11434'), 'http://localhost:11434');
   assert.equal(serverURL('https://example.test/ollama/v1/'), 'https://example.test/ollama');
   assert.throws(() => serverURL('https://user:secret@example.test'), /without credentials/);
 });
@@ -166,6 +172,29 @@ test('copied aliases use one matching digest allocation while mismatches and amb
   await catalog.refresh();
   assert.equal(catalog.models()[0].contextWindow, 16384);
   catalog.guard(catalog.models()[0]);
+});
+
+test('a forbidden stored Cloud tag leaves local discovery available', async () => {
+  let forbidden = 'remote-alias';
+  const fetcher: typeof fetch = async (input, init) => {
+    switch (new URL(String(input)).pathname) {
+      case '/api/tags': return Response.json({models: [local.tag, {name: 'remote-alias', remote_model: 'remote:cloud'}]});
+      case '/api/ps': return Response.json({models: []});
+      case '/api/show':
+        if (JSON.parse(String(init?.body)).model === forbidden) {
+          return Response.json({error: 'ollama cloud is disabled: remote model details are unavailable'}, {status: 403});
+        }
+        return Response.json(local.show);
+      default: return new Response(null, {status: 404});
+    }
+  };
+  const catalog = new Catalog('http://localhost:11434', fetcher);
+  await catalog.refresh();
+  assert.deepEqual(catalog.models().map(model => model.id), [local.tag.name]);
+  assert.match(catalog.discoveryNotice()!, /remote-alias — model details unavailable \(403\)/);
+
+  forbidden = local.tag.name;
+  await assert.rejects(new Catalog('http://localhost:11434', fetcher).refresh(), /HTTP 403/);
 });
 
 test('catalog notices identify retired Cloud versions', async () => {
