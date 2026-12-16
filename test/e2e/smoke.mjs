@@ -221,14 +221,15 @@ function hasMarker(content, marker) {
 }
 
 async function summarizeFileTool(events, project, file, assistantEvent) {
-  const started = events.find(event => event.type === 'tool_execution_start' && event.toolName === file.tool &&
-    event.toolCallId && typeof event.args?.path === 'string' &&
-    resolve(project, event.args.path) === join(project, file.name));
+  const attempts = events.filter(event => event.type === 'tool_execution_start');
+  const onFixture = event => event.toolName === file.tool && event.toolCallId &&
+    typeof event.args?.path === 'string' && resolve(project, event.args.path) === join(project, file.name);
+  const started = attempts.find(onFixture);
   const finished = started && events.slice(events.indexOf(started) + 1).find(event =>
     event.type === 'tool_execution_end' && event.toolName === file.tool && event.toolCallId === started.toolCallId);
   const result = {
     file: file.name, toolCallId: started?.toolCallId, started: !!started,
-    succeeded: finished?.isError === false,
+    succeeded: finished?.isError === false, outOfScope: attempts.some(event => !onFixture(event)),
   };
   const finishedBeforeReply = !!finished && events.indexOf(assistantEvent) > events.indexOf(finished);
   if (file.tool === 'read') {
@@ -246,7 +247,7 @@ async function runPi(root, endpoint, model, timeout, runtime, file) {
   const connections = join(root, 'connections.log');
   await Promise.all([home, agent, project].map(dir => mkdir(dir, {recursive: true})));
   const edit = file?.tool === 'edit';
-  if (edit) requireCheck(runtime.module, 'This Pi package does not expose the module needed for the scoped edit check.');
+  if (file) requireCheck(runtime.module, 'This Pi package does not expose the module needed for the scoped file check.');
   if (file) await writeFile(join(project, file.name), (edit ? file.original : file.marker) + '\n');
   await writeFile(connections, '');
   await writeFile(join(agent, 'settings.json'), JSON.stringify({lastChangelogVersion: runtime.version,
@@ -254,13 +255,13 @@ async function runPi(root, endpoint, model, timeout, runtime, file) {
 
   const toolPrompt = edit ? `Use the edit tool to replace ${JSON.stringify(file.original)} with ${JSON.stringify(file.marker)} in ${file.name}. Then reply with a short confirmation.`
     : `Use the read tool to read ${file?.name} in the current directory. Then reply with the marker from that file.`;
-  const toolArgs = edit ? ['--no-builtin-tools'] : file ? ['--tools', 'read'] : ['--no-tools'];
+  const toolArgs = file ? ['--no-builtin-tools'] : ['--no-tools'];
   const args = ['--import', new URL('./network.mjs', import.meta.url).href,
     runtime.cli, '--mode', 'json', '--no-session',
     ...toolArgs, '--no-extensions',
     '--no-skills', '--no-prompt-templates', '--no-themes', '--no-context-files',
     '-e', runtime.extension,
-    ...(edit ? ['-e', fileURLToPath(new URL('./scoped-edit.mjs', import.meta.url))] : []),
+    ...(file ? ['-e', fileURLToPath(new URL('./scoped-file.mjs', import.meta.url))] : []),
     '--model', `ollama/${model}`, '--thinking', 'off', file ? toolPrompt : prompt];
   const child = spawn(process.execPath, args, {
     cwd: project, stdio: ['ignore', 'pipe', 'pipe'],
@@ -268,7 +269,7 @@ async function runPi(root, endpoint, model, timeout, runtime, file) {
       XDG_CONFIG_HOME: home, XDG_CACHE_HOME: home, XDG_DATA_HOME: home, XDG_STATE_HOME: home,
       PI_CODING_AGENT_DIR: agent, PI_CODING_AGENT_SESSION_DIR: join(root, 'sessions'),
       PI_SMOKE_CONNECTIONS: connections, OLLAMA_HOST: endpoint, PI_SKIP_VERSION_CHECK: '1', PI_TELEMETRY: '0',
-      ...(edit ? {PI_SMOKE_PI_MODULE: runtime.module, PI_SMOKE_EDIT_FILE: join(project, file.name)} : {}),
+      ...(file ? {PI_SMOKE_PI_MODULE: runtime.module, PI_SMOKE_FILE: join(project, file.name), PI_SMOKE_FILE_TOOL: file.tool} : {}),
       ...(process.platform === 'win32' ? {SystemRoot: process.env.SystemRoot} : {})},
   });
   let stdout = '';
@@ -336,6 +337,7 @@ async function runLocalTurn(result, root, host, model, digest, runtime, file) {
   'The request trace did not establish completed streams from the supplied Ollama endpoint.');
   if (file) {
     const tool = pi[file.tool];
+    requireCheck(!tool.outOfScope, 'Pi attempted a tool action outside the smoke test scratch file.');
     const verified = file.tool === 'read' ? tool.markerInToolResult && tool.assistantFinishedAfterRead
       : tool.fileMatchesEdit && tool.assistantFinishedAfterEdit;
     requireCheck(tool.started && tool.succeeded && verified, file.tool === 'read'
