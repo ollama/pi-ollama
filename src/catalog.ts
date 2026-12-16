@@ -113,10 +113,11 @@ export function modelFrom(entry: Entry, host: string, allocation?: Allocation, p
   const capabilities = entry.show.capabilities ?? [];
   if (!capabilities.includes('completion')) return undefined;
   const maximum = advertisedContext(entry.show);
-  if (!maximum) return undefined;
   const allocated = allocation && (!entry.tag.digest || !allocation.digest || entry.tag.digest === allocation.digest)
     ? allocation.context_length : undefined;
-  const contextWindow = Number.isSafeInteger(allocated) && Number(allocated) > 0 ? Math.min(maximum, Number(allocated)) : maximum;
+  const contextWindow = allocated !== undefined && Number.isSafeInteger(allocated) && allocated > 0
+    ? Math.min(maximum ?? allocated, allocated) : maximum;
+  if (!contextWindow) return undefined;
   const outputLimit = Number.isSafeInteger(maxOutputTokens) && Number(maxOutputTokens) > 0 ? Number(maxOutputTokens) : DEFAULT_OUTPUT_TOKENS;
   const map = thinkingMap(entry.show);
   const vision = capabilities.includes('vision');
