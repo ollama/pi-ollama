@@ -59,4 +59,18 @@ jobs:
 
       - name: Publish tarball
         shell: bash
-        run: npm publish "./ollama-pi-${GITHUB_REF_NAME#v}.tgz" --ignore-scripts --access public --tag latest
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          if ! latest="$(npm view @ollama/pi@latest version --prefer-online)"; then
+            echo "Could not verify the current npm version. Retry the publish job." >&2
+            exit 1
+          fi
+          if [[ ! "$latest" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Expected a stable version on npm's latest tag. Got $latest." >&2
+            exit 1
+          fi
+          if [[ "$version" == "$latest" || "$(printf '%s\n' "$latest" "$version" | sort -V | tail -n 1)" != "$version" ]]; then
+            echo "Release $version must be newer than npm latest ($latest)." >&2
+            exit 1
+          fi
+          npm publish "./ollama-pi-$version.tgz" --ignore-scripts --access public
