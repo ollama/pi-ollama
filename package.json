@@ -4,6 +4,7 @@
   "description": "Ollama for Pi: direct Cloud with an API key and optional local models.",
   "type": "module",
   "license": "MIT",
+  "repository": {"type": "git", "url": "git+https://github.com/ollama/pi-ollama.git"},
   "files": ["index.ts", "src", "README.md", "LICENSE"],
   "pi": {"extensions": ["./index.ts"]},
   "scripts": {
