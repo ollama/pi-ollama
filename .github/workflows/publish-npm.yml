@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Test staging without uploading to npm
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -12,6 +18,8 @@ jobs:
   pack:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      version: ${{ steps.release.outputs.version }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -21,14 +29,25 @@ jobs:
           node-version: '24'
           package-manager-cache: false
 
-      - name: Check release tag
+      - name: Check release version
+        id: release
         shell: bash
         run: |
           version="$(node -p 'require("./package.json").version')"
-          if [[ "$GITHUB_REF_NAME" != "v$version" || ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Expected a stable tag matching package.json (v$version). Got $GITHUB_REF_NAME." >&2
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Expected a stable version in package.json. Got $version." >&2
             exit 1
           fi
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+              echo "Select main when running this workflow manually." >&2
+              exit 1
+            fi
+          elif [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "Expected tag v$version to match package.json. Got $GITHUB_REF_NAME." >&2
+            exit 1
+          fi
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
 
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: npm run typecheck
@@ -37,7 +56,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: npm-tarball
-          path: ollama-pi-*.tgz
+          path: ollama-pi-${{ steps.release.outputs.version }}.tgz
           if-no-files-found: error
 
   stage:
@@ -59,8 +78,11 @@ jobs:
 
       - name: Stage tarball for npm approval
         shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.pack.outputs.version }}
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
-          version="${GITHUB_REF_NAME#v}"
+          version="$RELEASE_VERSION"
           if ! latest="$(npm view @ollama/pi@latest version --prefer-online)"; then
             echo "Could not verify the current npm version. Retry the staging job." >&2
             exit 1
@@ -73,4 +95,8 @@ jobs:
             echo "Release $version must be newer than npm latest ($latest)." >&2
             exit 1
           fi
-          npm stage publish "./ollama-pi-$version.tgz" --ignore-scripts --access public
+          stage_args=(--ignore-scripts --access public)
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$DRY_RUN" != false ]]; then
+            stage_args+=(--dry-run)
+          fi
+          npm stage publish "./ollama-pi-$version.tgz" "${stage_args[@]}"
