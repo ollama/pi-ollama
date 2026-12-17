@@ -4,7 +4,15 @@ Use local and cloud Ollama models in [Pi](https://pi.dev/).
 
 ## Install
 
-Requires Pi 1.5.2+.
+Requires Pi 1.5.2 or later. Choose one install method per Pi profile.
+
+Install from npm.
+
+```sh
+pi install npm:@ollama/pi
+```
+
+You can also install from Git.
 
 ```sh
 pi install https://github.com/ollama/pi-ollama
