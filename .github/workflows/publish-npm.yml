@@ -1,4 +1,4 @@
-name: Publish to npm
+name: Stage npm release
 
 on:
   push:
@@ -40,7 +40,7 @@ jobs:
           path: ollama-pi-*.tgz
           if-no-files-found: error
 
-  publish:
+  stage:
     needs: pack
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -57,12 +57,12 @@ jobs:
         with:
           name: npm-tarball
 
-      - name: Publish tarball
+      - name: Stage tarball for npm approval
         shell: bash
         run: |
           version="${GITHUB_REF_NAME#v}"
           if ! latest="$(npm view @ollama/pi@latest version --prefer-online)"; then
-            echo "Could not verify the current npm version. Retry the publish job." >&2
+            echo "Could not verify the current npm version. Retry the staging job." >&2
             exit 1
           fi
           if [[ ! "$latest" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
@@ -73,4 +73,4 @@ jobs:
             echo "Release $version must be newer than npm latest ($latest)." >&2
             exit 1
           fi
-          npm publish "./ollama-pi-$version.tgz" --ignore-scripts --access public
+          npm stage publish "./ollama-pi-$version.tgz" --ignore-scripts --access public
