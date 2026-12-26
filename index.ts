@@ -115,7 +115,10 @@ export default async function ollama(pi: ExtensionAPI) {
     let finish!: () => void;
     preparing = new Promise<void>(resolve => { finish = resolve; });
     try {
-      const host = serverURL(selected.baseUrl);
+      const selectedHost = serverURL(selected.baseUrl);
+      // Pi builds an unknown model from the first listed model, which can be a
+      // Cloud model. Keep a local ID on the configured server.
+      const host = !source.directCloud && selectedHost === CLOUD_HOST ? source.host : selectedHost;
       // The provider's request guard reports an invalid Cloud endpoint normally,
       // before a real API key could be sent to a different host.
       if (source.directCloud && host !== CLOUD_HOST) return;
@@ -132,7 +135,7 @@ export default async function ollama(pi: ExtensionAPI) {
       });
       await ctx.modelRegistry.refresh({providers: [source.provider], allowNetwork: false});
       const refreshed = ctx.modelRegistry.find(source.provider, selected.id);
-      if (refreshed && (runSession ? !isDeepStrictEqual(refreshed, selected) : refreshed.contextWindow !== selected.contextWindow) && ctx.model?.provider === selected.provider && ctx.model.id === selected.id) {
+      if (refreshed && (runSession ? !isDeepStrictEqual(refreshed, selected) : (refreshed.contextWindow !== selected.contextWindow || refreshed.baseUrl !== selected.baseUrl)) && ctx.model?.provider === selected.provider && ctx.model.id === selected.id) {
         await pi.setModel(refreshed);
       }
       source.guard(refreshed ?? selected);

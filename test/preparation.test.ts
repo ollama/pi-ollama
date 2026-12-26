@@ -3,8 +3,8 @@ import {mkdtemp, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'node:test';
-import type {Api, Model, Provider} from '@earendil-works/pi-ai';
-import type {ExtensionAPI, ExtensionContext} from '@earendil-works/pi-coding-agent';
+import {InMemoryCredentialStore, InMemoryModelsStore, type Api, type Model, type Provider} from '@earendil-works/pi-ai';
+import {ModelRuntime, resolveCliModel, type ExtensionAPI, type ExtensionContext} from '@earendil-works/pi-coding-agent';
 import ollama from '../index.ts';
 
 test('an Ollama tool-support rejection tells Pi users how to switch models or chat without tools', async t => {
@@ -164,4 +164,77 @@ test('a disconnected server suggests a Cloud model only when an API key is confi
     assert.deepEqual(await handlers.get('message_end')!({message}, ctx),
       {message: {...message, errorMessage: `${expected}\nDetails: fetch failed`}});
   }
+});
+
+for (const runSession of [false, true]) test(`an unknown local model stays on the configured server when Cloud models are listed (${runSession ? 'ollama run' : 'standalone'})`, {timeout: 10000}, async t => {
+  const agentDir = await mkdtemp(join(tmpdir(), 'pi-unknown-model-'));
+  const previousEnv = {...process.env};
+  const names = ['PI_CODING_AGENT_DIR', 'OLLAMA_HOST', 'OLLAMA_API_KEY', 'OLLAMA_LAUNCH_PI', 'OLLAMA_RUN_CLI',
+    'OLLAMA_TASK_MODEL', 'OLLAMA_TASK_NO_CLOUD', 'OLLAMA_NO_CLOUD', 'PI_OFFLINE'];
+  t.after(async () => {
+    for (const name of names) {
+      if (previousEnv[name] === undefined) delete process.env[name];
+      else process.env[name] = previousEnv[name];
+    }
+    await rm(agentDir, {recursive: true, force: true, maxRetries: 3});
+  });
+  const host = 'http://example.test:11434';
+  for (const name of names) delete process.env[name];
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  process.env.OLLAMA_HOST = host;
+  // ollama run lists Cloud models first with a saved key and no server sign-in.
+  if (runSession) Object.assign(process.env, {OLLAMA_RUN_CLI: 'true', OLLAMA_API_KEY: 'fixture-cloud-key'});
+  const installed = ['local:latest'];
+  const cloudPaths: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (input: string | URL | Request) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    const cloud = url.origin === 'https://ollama.com';
+    if (cloud) cloudPaths.push(url.pathname);
+    if (url.pathname === '/api/me') return runSession ? Response.json({error: 'Unauthorized'}, {status: 401}) : Response.json({name: 'fixture'});
+    if (url.pathname === '/api/tags') return Response.json({models: (cloud ? ['fixture'] : installed).map(name => ({name}))});
+    if (url.pathname === '/api/show') return Response.json({capabilities: ['completion'], model_info: {'model.context_length': 65536}});
+    if (url.pathname === '/api/ps') return cloud ? Response.json({error: 'Unauthorized'}, {status: 401})
+      : Response.json({models: installed.map(name => ({name, context_length: 65536}))});
+    return Response.json({error: 'Unexpected endpoint'}, {status: 404});
+  });
+
+  let provider!: Provider<'openai-completions'>;
+  let selected: Model<Api>;
+  const notices: string[] = [];
+  const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => Promise<unknown>>();
+  const ctx = {
+    get model() { return selected; },
+    mode: 'tui', hasUI: true, scopedModels: [],
+    ui: {setStatus() {}, notify(message: string) { notices.push(message); }},
+    modelRegistry: {
+      async refresh() {},
+      find: (_provider: string, id: string) => provider.getModels().find(model => model.id === id),
+    },
+  } as unknown as ExtensionContext;
+  await ollama({
+    registerProvider(value: Provider<'openai-completions'>) { if (value.id === 'ollama') provider = value; },
+    registerTool() {}, registerCommand() {}, events: {emit() {}, on() {}},
+    on(name: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<unknown>) { handlers.set(name, handler); },
+    async setModel(model: Model<Api>) { selected = model; return true; },
+  } as unknown as ExtensionAPI);
+
+  // Pi builds an unknown model from the provider's first model, which is a Cloud model here.
+  const runtime = await ModelRuntime.create({credentials: new InMemoryCredentialStore(),
+    modelsStore: new InMemoryModelsStore(), modelsPath: null, refreshOnCreate: false});
+  runtime.registerNativeProvider(provider);
+  await runtime.refresh({allowNetwork: false});
+  const resolved = resolveCliModel({cliModel: 'ollama/missing:1b', modelRuntime: runtime}).model;
+  assert.equal(resolved?.baseUrl, 'https://ollama.com/v1', 'Pi copies the Cloud endpoint');
+  selected = resolved;
+
+  await handlers.get('model_select')!({source: 'set'}, ctx);
+  assert.match(notices.pop() ?? '', /^Model "missing:1b" isn’t installed on this Ollama server\.[^]*ollama pull missing:1b/);
+  assert.ok(provider.getModels().some(model => model.id === 'local:latest'), 'Installed models stay listed');
+
+  // A model downloaded after startup must also use the server, not the copied endpoint.
+  installed.push('missing:1b');
+  await handlers.get('model_select')!({source: 'set'}, ctx);
+  assert.deepEqual(notices, []);
+  assert.equal(selected.baseUrl, `${host}/v1`);
+  assert.ok(!cloudPaths.includes('/api/ps'), 'The local catalog never queries ollama.com');
 });

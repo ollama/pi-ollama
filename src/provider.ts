@@ -21,6 +21,10 @@ export function ollamaProvider(server: Catalog, cloud: Catalog, hasSubmittedImag
       throw new Error('Cloud models must use the configured Ollama server or https://ollama.com/v1.');
     }
     source.guard(model);
+    // A models.json override can still pair a local model with the Cloud endpoint.
+    if (!direct && server.host !== CLOUD_HOST && serverURL(model.baseUrl) === CLOUD_HOST) {
+      throw new Error(`"${model.id}" is a local model, but its address is ${CLOUD_HOST}. Remove the Ollama baseUrl override in models.json, or use /model to choose a Cloud model.`);
+    }
     if (hasSubmittedImages() && !model.input.includes('image')) throw new UnsupportedImagesError(model.id);
   }
   async function requestOptions(model: Model<Api>, options?: StreamOptions, localMaxTokens?: number) {

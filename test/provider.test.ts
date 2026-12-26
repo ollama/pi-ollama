@@ -224,3 +224,22 @@ test('one provider keeps local and Cloud model identities distinct and never for
     }
   } finally { globalThis.fetch = originalFetch; }
 });
+
+test('a local model never sends its prompt to ollama.com through an endpoint override', async t => {
+  const catalog = new Catalog('http://server.example.test', async input => {
+    const path = new URL(String(input)).pathname;
+    if (path === '/api/tags') return Response.json({models: [{name: 'local:latest'}]});
+    if (path === '/api/show') return Response.json({capabilities: ['completion'], model_info: {'fixture.context_length': 65536}});
+    if (path === '/api/ps') return Response.json({models: [{name: 'local:latest', context_length: 65536}]});
+    return Response.json({}, {status: 404});
+  });
+  await catalog.refresh();
+  const requests = t.mock.method(globalThis, 'fetch', async () => { throw new Error('Unexpected request'); });
+  const provider = ollamaProvider(catalog, new Catalog('https://ollama.com', globalThis.fetch, true), () => false);
+  const model = {...catalog.models()[0], baseUrl: 'https://ollama.com/v1'};
+  const context = normalizeContext({messages: [{role: 'user', content: 'Private prompt', timestamp: 0}]});
+  for (const stream of [provider.stream, provider.streamSimple]) {
+    assert.throws(() => stream(model, context), /"local:latest" is a local model, but its address is https:\/\/ollama\.com/);
+  }
+  assert.equal(requests.mock.callCount(), 0);
+});
